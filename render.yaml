@@ -1,4 +1,4 @@
-# v2.0.0: all ETUS Sétif lines + staff (drivers/collectors with photos).
+# v4.0.0: all ETUS Sétif lines + staff + collector/driver names & phones + name search.
 # Render Blueprint (optional). You can also create the Web Service by hand
 # in the Render dashboard — see README.md. Set CENTRAL_CODE yourself in the
 # dashboard (Environment tab); never commit a real secret code here.

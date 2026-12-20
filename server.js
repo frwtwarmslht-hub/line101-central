@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v2.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v4.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -12,6 +12,16 @@
  * devices/sheets sent without a line are treated as line "101".
  * New in v2: GET /api/lines, GET/POST /api/staff,
  * POST /api/staff/delete, GET /api/buses?line=...
+ * New in v3: heartbeat accepts collectorName, driverName, busNumber
+ * (legacy collector/driver/bus still accepted and kept in sync);
+ * missing/empty fields keep their previous values instead of blanking.
+ * GET /api/buses and /api/buses?line=... returns those fields plus lastSeen.
+ * New in v4: heartbeat accepts collectorPhone/driverPhone (aliases
+ * collectorTel/driverTel, collectorPhoneNumber/driverPhoneNumber);
+ * staff records gain a phone field; GET /api/search?q=... finds a
+ * collector/driver by (partial, Arabic-normalized) name and reports
+ * their CURRENT line/bus from the latest heartbeat naming them, merged
+ * with the staff registry (photo/phone) when the name matches.
  */
 const http = require('http');
 const fs = require('fs');
@@ -25,6 +35,10 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
+const VERSION = '4.0.0';
+const MAX_NAME_CHARS = 80;
+const MAX_BUS_NUMBER_CHARS = 20;
+const MAX_PHONE_CHARS = 25;
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
@@ -123,6 +137,102 @@ function readBody(req) {
 function isNonEmptyString(v) { return typeof v === 'string' && v.trim().length > 0; }
 function nowIso() { return new Date().toISOString(); }
 
+// Sanitize a short text field (names, bus number): strings/numbers only,
+// control characters stripped, whitespace collapsed, length-limited.
+// Returns null when absent/empty/wrong type, meaning "keep previous".
+function cleanShortText(v, maxChars) {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  const cleaned = String(v)
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxChars)
+    .trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+// First usable value among aliases, e.g. collectorName then legacy collector.
+function firstCleanText(values, maxChars) {
+  for (const v of values) {
+    const cleaned = cleanShortText(v, maxChars);
+    if (cleaned != null) return cleaned;
+  }
+  return null;
+}
+
+// Sanitize a phone number: keep digits, a leading +, spaces, dashes and
+// parentheses only; length-limited; needs at least 6 digits to count.
+// Returns null when absent/empty/invalid, meaning "keep previous"
+// (heartbeat) — an old subsidiary app must never blank a stored phone.
+function cleanPhone(v) {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  let cleaned = String(v)
+    .replace(/[^\d+\s\-()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_PHONE_CHARS)
+    .trim();
+  // '+' only makes sense at the start.
+  if (cleaned.indexOf('+') > 0) cleaned = cleaned.replace(/\+/g, '').trim();
+  const digits = cleaned.replace(/\D/g, '');
+  return digits.length >= 6 ? cleaned : null;
+}
+function firstCleanPhone(values) {
+  for (const v of values) {
+    const cleaned = cleanPhone(v);
+    if (cleaned != null) return cleaned;
+  }
+  return null;
+}
+
+// ---------- Arabic-insensitive name matching (for /api/search) ----------
+// Lowercases, strips diacritics (tashkeel), tatweel and punctuation, and
+// folds common letter variants: ة->ه, ى->ي, إ/أ/آ/ٱ->ا, ؤ->و, ئ->ي,
+// standalone ء dropped. So "السعيد" finds "السّعيد", "فاطمه" finds "فاطمة".
+function normalizeArabicName(v) {
+  return String(v == null ? '' : v)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')        // Latin combining marks
+    .replace(/[\u064b-\u065f\u0670\u0640]/g, '') // tashkeel, superscript alef, tatweel
+    .replace(/[\u06d6-\u06ed]/g, '')        // Quranic annotation marks
+    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627') // آ أ إ ٱ -> ا
+    .replace(/\u0629/g, '\u0647')           // ة -> ه
+    .replace(/\u0649/g, '\u064a')           // ى -> ي
+    .replace(/\u0624/g, '\u0648')           // ؤ -> و
+    .replace(/\u0626/g, '\u064a')           // ئ -> ي
+    .replace(/\u0621/g, '')                 // ء dropped
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+// True when every query token appears (as a substring) in the candidate
+// name: searching by first name, surname, both (any order) or a partial
+// token all work. A query with 4+ digits also matches by phone digits.
+function matchesNameQuery(queryNorm, candidateName, phone) {
+  if (!queryNorm) return false;
+  const cand = normalizeArabicName(candidateName);
+  const tokens = queryNorm.split(' ').filter(Boolean);
+  if (tokens.length > 0 && cand &&
+      tokens.every((t) => cand.indexOf(t) !== -1)) return true;
+  const qDigits = queryNorm.replace(/\D/g, '');
+  if (qDigits.length >= 4 && phone) {
+    return String(phone).replace(/\D/g, '').indexOf(qDigits) !== -1;
+  }
+  return false;
+}
+// Order-insensitive identity key for a full name ("مهشي السعيد" ==
+// "السعيد مهشي"), used to dedupe a person across buses and to merge a
+// bus heartbeat person with their staff-registry record (photo).
+function nameIdentityKey(name) {
+  const norm = normalizeArabicName(name);
+  return norm ? norm.split(' ').sort().join(' ') : '';
+}
+function staffRoleKey(role) {
+  if (role === 'قابض') return 'collector';
+  if (role === 'سائق') return 'driver';
+  return null;
+}
+
 // A line ref is valid only if it is one of the known LINES refs.
 // Anything else (absent, wrong type, unknown) falls back to "101",
 // which is what the v14 subsidiary app implicitly is.
@@ -154,6 +264,7 @@ function staffView(record) {
     role: record.role,
     line: normalizeLine(record.line),
     bus: record.bus != null ? record.bus : null,
+    phone: cleanPhone(record.phone),
     photo: typeof record.photo === 'string' ? record.photo : null,
     updatedAt: record.updatedAt || null,
   };
@@ -176,6 +287,34 @@ function sortStaff(list) {
 function sortedDevices() {
   return Object.values(db.devices)
     .sort((a, b) => String(b.lastSeen || '').localeCompare(String(a.lastSeen || '')));
+}
+
+// Bus/device as returned by GET /api/buses and GET /api/devices.
+// Guarantees the v3 fields (collectorName, driverName, busNumber, line,
+// lastSeen) even for records stored by v2/v14, deriving them from the
+// legacy collector/driver/bus fields; legacy aliases stay in sync.
+function busView(device) {
+  const d = device || {};
+  const collectorName = firstCleanText([d.collectorName, d.collector], MAX_NAME_CHARS);
+  const driverName = firstCleanText([d.driverName, d.driver], MAX_NAME_CHARS);
+  const busNumber = firstCleanText([d.busNumber, d.bus], MAX_BUS_NUMBER_CHARS);
+  const collectorPhone = firstCleanPhone(
+    [d.collectorPhone, d.collectorTel, d.collectorPhoneNumber]);
+  const driverPhone = firstCleanPhone(
+    [d.driverPhone, d.driverTel, d.driverPhoneNumber]);
+  return {
+    ...d,
+    bus: busNumber,
+    busNumber,
+    collector: collectorName,
+    collectorName,
+    driver: driverName,
+    driverName,
+    collectorPhone,
+    driverPhone,
+    line: deviceLine(d),
+    lastSeen: d.lastSeen || null,
+  };
 }
 
 // Summary fields lifted from the sheet, plus the full sheet object.
@@ -222,10 +361,10 @@ const server = http.createServer(async (req, res) => {
 
     // Health (no auth)
     if (method === 'GET' && pathname === '/health') {
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, service: 'line101-central-server', version: VERSION });
     }
     if (method === 'GET' && pathname === '/') {
-      return sendJson(res, 200, { ok: true, service: 'line101-central-server', version: '2.0.0' });
+      return sendJson(res, 200, { ok: true, service: 'line101-central-server', version: VERSION });
     }
 
     // Everything under /api/* requires the central code.
@@ -241,19 +380,37 @@ const server = http.createServer(async (req, res) => {
         if (!isNonEmptyString(body.deviceCode)) {
           return sendJson(res, 400, { error: 'deviceCode required' });
         }
-        const previous = db.devices[body.deviceCode] || {};
+        const previous = busView(db.devices[body.deviceCode] || {});
+        // v3 names, legacy aliases accepted; missing/empty keeps previous
+        // (v14 subsidiary sends none of these and must not blank them).
+        const collectorName = firstCleanText(
+          [body.collectorName, body.collector], MAX_NAME_CHARS) || previous.collectorName;
+        const driverName = firstCleanText(
+          [body.driverName, body.driver], MAX_NAME_CHARS) || previous.driverName;
+        const busNumber = firstCleanText(
+          [body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS) || previous.busNumber;
+        // v4 phones; aliases accepted; missing/empty/invalid keeps previous.
+        const collectorPhone = firstCleanPhone(
+          [body.collectorPhone, body.collectorTel, body.collectorPhoneNumber])
+          || previous.collectorPhone;
+        const driverPhone = firstCleanPhone(
+          [body.driverPhone, body.driverTel, body.driverPhoneNumber])
+          || previous.driverPhone;
         const device = {
           deviceCode: body.deviceCode,
-          bus: body.bus != null ? body.bus : null,
-          // v14 sends no line: valid line else "101".
-          line: normalizeLine(body.line),
-          // Optional crew names: store when sent, keep previous otherwise.
-          collector: isNonEmptyString(body.collector)
-            ? body.collector.trim()
-            : (previous.collector != null ? previous.collector : null),
-          driver: isNonEmptyString(body.driver)
-            ? body.driver.trim()
-            : (previous.driver != null ? previous.driver : null),
+          bus: busNumber,
+          busNumber,
+          // Valid line when sent; missing/invalid keeps previous,
+          // and a brand-new v14 device (no line ever) defaults to "101".
+          line: isValidLine(body.line)
+            ? String(body.line).trim()
+            : (previous.line || '101'),
+          collector: collectorName,
+          collectorName,
+          driver: driverName,
+          driverName,
+          collectorPhone,
+          driverPhone,
           direction: body.direction != null ? body.direction : null,
           nextStation: body.nextStation != null ? body.nextStation : null,
           speedKmh: typeof body.speedKmh === 'number' ? body.speedKmh : null,
@@ -324,6 +481,22 @@ const server = http.createServer(async (req, res) => {
           photo = existing && typeof existing.photo === 'string' ? existing.photo : null;
         }
 
+        // phone: absent on update = keep existing; explicit null/'' =
+        // clear it; a non-empty value must look like a phone number.
+        let phone;
+        const phoneInput = ['phone', 'tel', 'phoneNumber']
+          .find((k) => Object.prototype.hasOwnProperty.call(body, k));
+        if (phoneInput === undefined) {
+          phone = existing ? cleanPhone(existing.phone) : null;
+        } else if (body[phoneInput] == null || String(body[phoneInput]).trim() === '') {
+          phone = null;
+        } else {
+          phone = cleanPhone(body[phoneInput]);
+          if (phone == null) {
+            return sendJson(res, 400, { error: 'phone must contain at least 6 digits' });
+          }
+        }
+
         const record = {
           id,
           name: body.name.trim(),
@@ -337,6 +510,7 @@ const server = http.createServer(async (req, res) => {
             : (body.bus === null || body.bus === ''
               ? null
               : (existing && existing.bus != null ? existing.bus : null)),
+          phone,
           photo,
           updatedAt: nowIso(),
         };
@@ -356,13 +530,148 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      // GET /api/search?q=السعيد
+      // Find a person by name (first name, surname, both in any order, or
+      // a partial token; Arabic spelling variants are folded, see
+      // normalizeArabicName). The subsidiary heartbeat is the source of
+      // truth for where someone works NOW: a person named on several
+      // buses is reported once, on the bus whose heartbeat is most
+      // recent (current:true). Staff-registry records enrich a bus
+      // result with photo/phone (source "bus+staff") or, when the person
+      // is not on any bus, appear alone with their registered line/bus
+      // (current:false, source "staff").
+      if (method === 'GET' && pathname === '/api/search') {
+        const q = (url.searchParams.get('q') || '').trim();
+        const queryNorm = normalizeArabicName(q);
+        if (!queryNorm) return sendJson(res, 200, { results: [] });
+
+        const staffRecords = Object.values(db.staff).map(staffView);
+        // Staff lookup by identity key + role, for photo/phone merging.
+        const staffByIdentity = new Map();
+        for (const st of staffRecords) {
+          const roleKey = staffRoleKey(st.role);
+          const key = nameIdentityKey(st.name + ' ' + (st.surname || ''));
+          if (!roleKey || !key) continue;
+          const mapKey = key + '|' + roleKey;
+          const prev = staffByIdentity.get(mapKey);
+          if (!prev || String(st.updatedAt || '') > String(prev.updatedAt || '')) {
+            staffByIdentity.set(mapKey, st);
+          }
+        }
+
+        // A phone belongs to the person, not the bus: remember the most
+        // recent phone seen for each person+role on ANY bus, so moving
+        // to a bus whose heartbeat omits the phone does not lose it.
+        const knownPhones = new Map();
+        for (const device of sortedDevices()) {
+          const bus = busView(device);
+          const crewPhones = [
+            ['collector', bus.collectorName, bus.collectorPhone],
+            ['driver', bus.driverName, bus.driverPhone],
+          ];
+          for (const [role, name, phone] of crewPhones) {
+            if (!name || !phone) continue;
+            const k = nameIdentityKey(name) + '|' + role;
+            if (!knownPhones.has(k)) knownPhones.set(k, phone);
+          }
+        }
+
+        // Bus-derived results: devices newest-first, first sighting of a
+        // person+role wins (that is their current bus).
+        const results = [];
+        const seenOnBus = new Set(); // identity|role already reported
+        const mergedStaffIds = new Set();
+        for (const device of sortedDevices()) {
+          const bus = busView(device);
+          const crew = [
+            { role: 'collector', roleAr: 'قابض', name: bus.collectorName, phone: bus.collectorPhone },
+            { role: 'driver', roleAr: 'سائق', name: bus.driverName, phone: bus.driverPhone },
+          ];
+          for (const person of crew) {
+            if (!person.name) continue;
+            const identity = nameIdentityKey(person.name);
+            const dedupeKey = identity + '|' + person.role;
+            if (seenOnBus.has(dedupeKey)) continue;
+            seenOnBus.add(dedupeKey);
+            const staffMatch = staffByIdentity.get(dedupeKey) || null;
+            const phone = person.phone || knownPhones.get(dedupeKey) || (staffMatch ? staffMatch.phone : null);
+            if (!matchesNameQuery(queryNorm, person.name, phone) &&
+                !(staffMatch && matchesNameQuery(
+                  queryNorm, staffMatch.name + ' ' + (staffMatch.surname || ''), phone))) {
+              continue;
+            }
+            if (staffMatch) mergedStaffIds.add(staffMatch.id);
+            results.push({
+              name: person.name,
+              role: person.role,
+              roleAr: person.roleAr,
+              phone: phone || null,
+              line: bus.line,
+              busNumber: bus.busNumber,
+              direction: bus.direction != null ? bus.direction : null,
+              nextStation: bus.nextStation != null ? bus.nextStation : null,
+              lastSeen: bus.lastSeen,
+              updatedAt: bus.lastSeen,
+              photo: staffMatch ? staffMatch.photo : null,
+              staffId: staffMatch ? staffMatch.id : null,
+              deviceCode: bus.deviceCode || null,
+              current: true,
+              source: staffMatch ? 'bus+staff' : 'bus',
+            });
+          }
+        }
+
+        // Staff-only results: registered but not currently on a bus
+        // (or registered under a name no heartbeat uses). One per
+        // person+role, most recently updated record wins.
+        const staffOnly = new Map();
+        for (const st of staffRecords) {
+          if (mergedStaffIds.has(st.id)) continue;
+          const fullName = (st.name + ' ' + (st.surname || '')).trim();
+          if (!matchesNameQuery(queryNorm, fullName, st.phone)) continue;
+          const roleKey = staffRoleKey(st.role);
+          const dedupeKey = nameIdentityKey(fullName) + '|' + (roleKey || st.role);
+          if (seenOnBus.has(dedupeKey)) continue; // already shown on their bus
+          const prev = staffOnly.get(dedupeKey);
+          if (prev && String(prev.updatedAt || '') >= String(st.updatedAt || '')) continue;
+          staffOnly.set(dedupeKey, {
+            name: fullName,
+            role: roleKey || st.role,
+            roleAr: st.role,
+            phone: st.phone || null,
+            line: st.line,
+            busNumber: st.bus != null ? String(st.bus) : null,
+            direction: null,
+            nextStation: null,
+            lastSeen: null,
+            updatedAt: st.updatedAt,
+            photo: st.photo,
+            staffId: st.id,
+            deviceCode: null,
+            current: false,
+            source: 'staff',
+          });
+        }
+        results.push(...staffOnly.values());
+
+        // Current assignments first (newest heartbeat first), then
+        // staff-only records (newest update first).
+        results.sort((a, b) => {
+          if (a.current !== b.current) return a.current ? -1 : 1;
+          return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+        });
+        return sendJson(res, 200, { results: results.slice(0, 50) });
+      }
+
       // GET /api/buses?line=101  (line defaults to 101)
       if (method === 'GET' && pathname === '/api/buses') {
         const lineParam = url.searchParams.get('line');
         const line = lineParam != null && lineParam !== ''
           ? lineParam.trim()
           : '101';
-        const buses = sortedDevices().filter((d) => deviceLine(d) === line);
+        const buses = sortedDevices()
+          .filter((d) => deviceLine(d) === line)
+          .map(busView);
         return sendJson(res, 200, { buses });
       }
 
@@ -393,7 +702,7 @@ const server = http.createServer(async (req, res) => {
 
       // GET /api/devices
       if (method === 'GET' && pathname === '/api/devices') {
-        return sendJson(res, 200, { devices: sortedDevices() });
+        return sendJson(res, 200, { devices: sortedDevices().map(busView) });
       }
 
       // GET /api/sheets?q=...&line=101
@@ -447,7 +756,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v2.0.0 (all lines + staff) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');

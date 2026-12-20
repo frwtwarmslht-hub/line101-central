@@ -1,1 +1,13 @@
-{"description":"ETUS Sétif central server for all lines (101-109) and staff (drivers/collectors), backward compatible with the v14 line-101 subsidiary app","engines":{"node":">=18"},"main":"server.js","name":"line101-central-server","private":true,"scripts":{"start":"node server.js"},"version":"2.0.0"}
+{
+  "description": "ETUS Sétif central server for all lines (101-109) and staff (drivers/collectors with phones), name search for current bus assignment, backward compatible with the v14 line-101 subsidiary app",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "line101-central-server",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "4.0.0"
+}
