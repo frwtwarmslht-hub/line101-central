@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v4.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v6.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -22,6 +22,24 @@
  * collector/driver by (partial, Arabic-normalized) name and reports
  * their CURRENT line/bus from the latest heartbeat naming them, merged
  * with the staff registry (photo/phone) when the name matches.
+ * New in v5: collector sheets carry bundleSerials (the collector's eight
+ * bundle serial numbers, exactly as written) and remainingMoney (باقي المال);
+ * both are normalized, stored, and returned in sheet list/detail.
+ * Older sheets without them return eight empty serials and empty money.
+ * New in v5.1: collector sheets also keep collectorPhone/driverPhone
+ * (sent by the subsidiary with the sheet) and return them in sheet
+ * list/detail, so the central app can print them in the sheet PDF.
+ * Older sheets return empty phones. No other shape changes.
+ * New in v6: driver bus-condition fields — busCondition ("good"/"defect"),
+ * driverNote (free text) and inspectionTime — on collector sheets and on
+ * the bus heartbeat. Sheets accept them at top level or inside the sheet
+ * object and return them in list/detail (and inside the sheet object);
+ * heartbeats store them on the bus status, returned by /api/buses,
+ * /api/devices and /api/search, so the central bus popup shows the latest
+ * condition. Merge rule (both): a field ABSENT from the payload keeps its
+ * stored value, so older apps never erase it; a field sent empty/null
+ * clears it; an invalid non-empty busCondition keeps the stored value.
+ * Old sheets/devices without the fields return empty strings.
  */
 const http = require('http');
 const fs = require('fs');
@@ -35,10 +53,12 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '4.0.0';
+const VERSION = '6.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
+const MAX_DRIVER_NOTE_CHARS = 1000;
+const MAX_INSPECTION_TIME_CHARS = 40;
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
@@ -184,6 +204,65 @@ function firstCleanPhone(values) {
   return null;
 }
 
+// ---------- driver bus-condition fields (v6) ----------
+// busCondition: "good" or "defect" (case-insensitive); anything else
+// normalizes to '' (no condition reported).
+function normalizeBusCondition(v) {
+  if (typeof v !== 'string') return '';
+  const c = v.trim().toLowerCase();
+  return (c === 'good' || c === 'defect') ? c : '';
+}
+// driverNote: free text (Arabic welcome); line breaks kept, other
+// control characters stripped, length-limited.
+function normalizeDriverNote(v) {
+  if (typeof v !== 'string' && typeof v !== 'number') return '';
+  return String(v)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .trim()
+    .slice(0, MAX_DRIVER_NOTE_CHARS)
+    .trim();
+}
+// inspectionTime: kept as written (e.g. "06:30" or an ISO timestamp),
+// whitespace collapsed, length-limited.
+function normalizeInspectionTime(v) {
+  if (typeof v !== 'string' && typeof v !== 'number') return '';
+  return String(v)
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_INSPECTION_TIME_CHARS)
+    .trim();
+}
+const CONDITION_FIELDS = [
+  ['busCondition', normalizeBusCondition],
+  ['driverNote', normalizeDriverNote],
+  ['inspectionTime', normalizeInspectionTime],
+];
+// Merge one condition field from a payload into its stored value:
+// absent = keep previous (older apps must not erase it); sent
+// empty/null = clear; invalid non-empty (e.g. unknown busCondition)
+// = keep previous rather than storing garbage.
+function mergedConditionField(source, key, previous, normalize) {
+  if (!source || !Object.prototype.hasOwnProperty.call(source, key)) {
+    return previous || '';
+  }
+  const raw = source[key];
+  if (raw == null || (typeof raw === 'string' && raw.trim() === '')) return '';
+  return normalize(raw) || previous || '';
+}
+// Condition fields of a stored sheet record (record level wins, then
+// inside the sheet object); old records return empty strings.
+function sheetConditionFields(record) {
+  const r = record || {};
+  const sh = r.sheet || {};
+  const out = {};
+  for (const [key, normalize] of CONDITION_FIELDS) {
+    out[key] = normalize(r[key]) || normalize(sh[key]);
+  }
+  return out;
+}
+
 // ---------- Arabic-insensitive name matching (for /api/search) ----------
 // Lowercases, strips diacritics (tashkeel), tatweel and punctuation, and
 // folds common letter variants: ة->ه, ى->ي, إ/أ/آ/ٱ->ا, ؤ->و, ئ->ي,
@@ -312,14 +391,35 @@ function busView(device) {
     driverName,
     collectorPhone,
     driverPhone,
+    busCondition: normalizeBusCondition(d.busCondition),
+    driverNote: normalizeDriverNote(d.driverNote),
+    inspectionTime: normalizeInspectionTime(d.inspectionTime),
     line: deviceLine(d),
     lastSeen: d.lastSeen || null,
   };
 }
 
+// The collector's eight bundle serials, exactly as written (letters+digits).
+function normalizeBundleSerials(v) {
+  const out = ['', '', '', '', '', '', '', ''];
+  if (Array.isArray(v)) {
+    for (let i = 0; i < 8 && i < v.length; i++) {
+      out[i] = v[i] == null ? '' : String(v[i]).trim().slice(0, 40);
+    }
+  }
+  return out;
+}
+
+// Remaining money (باقي المال): kept as written, string form.
+function normalizeRemainingMoney(v) {
+  if (v == null) return '';
+  return String(v).trim().slice(0, 40);
+}
+
 // Summary fields lifted from the sheet, plus the full sheet object.
 function sheetSummary(record) {
   const s = record.sheet || {};
+  const condition = sheetConditionFields(record);
   return {
     id: s.id,
     deviceCode: record.deviceCode,
@@ -332,10 +432,15 @@ function sheetSummary(record) {
     period: s.period || null,
     collector: s.collector || null,
     driver: s.driver || null,
+    collectorPhone: record.collectorPhone || s.collectorPhone || '',
+    driverPhone: record.driverPhone || s.driverPhone || '', 
+    bundleSerials: normalizeBundleSerials(s.bundleSerials),
+    remainingMoney: normalizeRemainingMoney(s.remainingMoney),
+    ...condition,
     bundles: Array.isArray(s.bundles) ? s.bundles : [],
     trips101: Array.isArray(s.trips101) ? s.trips101 : [],
     tripsStation: Array.isArray(s.tripsStation) ? s.tripsStation : [],
-    sheet: s,
+    sheet: { ...s, ...condition },
   };
 }
 
@@ -396,6 +501,14 @@ const server = http.createServer(async (req, res) => {
         const driverPhone = firstCleanPhone(
           [body.driverPhone, body.driverTel, body.driverPhoneNumber])
           || previous.driverPhone;
+        // v6 bus condition; absent keeps previous (old heartbeat),
+        // sent empty clears, invalid busCondition keeps previous.
+        const busCondition = mergedConditionField(
+          body, 'busCondition', previous.busCondition, normalizeBusCondition);
+        const driverNote = mergedConditionField(
+          body, 'driverNote', previous.driverNote, normalizeDriverNote);
+        const inspectionTime = mergedConditionField(
+          body, 'inspectionTime', previous.inspectionTime, normalizeInspectionTime);
         const device = {
           deviceCode: body.deviceCode,
           bus: busNumber,
@@ -411,6 +524,9 @@ const server = http.createServer(async (req, res) => {
           driverName,
           collectorPhone,
           driverPhone,
+          busCondition,
+          driverNote,
+          inspectionTime,
           direction: body.direction != null ? body.direction : null,
           nextStation: body.nextStation != null ? body.nextStation : null,
           speedKmh: typeof body.speedKmh === 'number' ? body.speedKmh : null,
@@ -610,6 +726,9 @@ const server = http.createServer(async (req, res) => {
               busNumber: bus.busNumber,
               direction: bus.direction != null ? bus.direction : null,
               nextStation: bus.nextStation != null ? bus.nextStation : null,
+              busCondition: bus.busCondition,
+              driverNote: bus.driverNote,
+              inspectionTime: bus.inspectionTime,
               lastSeen: bus.lastSeen,
               updatedAt: bus.lastSeen,
               photo: staffMatch ? staffMatch.photo : null,
@@ -643,6 +762,9 @@ const server = http.createServer(async (req, res) => {
             busNumber: st.bus != null ? String(st.bus) : null,
             direction: null,
             nextStation: null,
+            busCondition: '',
+            driverNote: '',
+            inspectionTime: '',
             lastSeen: null,
             updatedAt: st.updatedAt,
             photo: st.photo,
@@ -686,7 +808,29 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'sheet.id required' });
         }
         const id = String(sheet.id);
+        sheet.bundleSerials = normalizeBundleSerials(sheet.bundleSerials);
+        sheet.remainingMoney = normalizeRemainingMoney(sheet.remainingMoney);
+        const prevSheet = db.sheets[id] || {};
+        // v6 bus condition: top level wins over inside-sheet; absent in
+        // both keeps the stored value (older payload must not erase it).
+        const prevCondition = sheetConditionFields(prevSheet);
+        const condition = {};
+        for (const [key, normalize] of CONDITION_FIELDS) {
+          const source = Object.prototype.hasOwnProperty.call(body, key) ? body : sheet;
+          condition[key] = mergedConditionField(
+            source, key, prevCondition[key], normalize);
+          sheet[key] = condition[key];
+        }
         db.sheets[id] = {
+          collectorPhone: firstCleanPhone(
+            [body.collectorPhone, body.collectorTel, body.collectorPhoneNumber,
+             sheet.collectorPhone]) || prevSheet.collectorPhone || '',
+          driverPhone: firstCleanPhone(
+            [body.driverPhone, body.driverTel, body.driverPhoneNumber,
+             sheet.driverPhone]) || prevSheet.driverPhone || '',
+          busCondition: condition.busCondition,
+          driverNote: condition.driverNote,
+          inspectionTime: condition.inspectionTime,
           deviceCode: body.deviceCode,
           bus: body.bus != null ? body.bus : null,
           // v14 sends no line: body.line, else sheet.line, else "101".
@@ -716,7 +860,8 @@ const server = http.createServer(async (req, res) => {
         if (q) {
           records = records.filter((r) => {
             const s = r.sheet || {};
-            const hay = [s.collector, s.driver, s.date, s.period, r.deviceCode]
+            const hay = [s.collector, s.driver, s.date, s.period, r.deviceCode,
+              s.remainingMoney, ...(Array.isArray(s.bundleSerials) ? s.bundleSerials : [])]
               .map((v) => (v == null ? '' : String(v).toLowerCase()));
             return hay.some((h) => h.includes(q));
           });
@@ -738,7 +883,14 @@ const server = http.createServer(async (req, res) => {
           bus: record.bus,
           line: sheetLine(record),
           receivedAt: record.receivedAt,
-          sheet: record.sheet,
+          collectorPhone: record.collectorPhone
+            || (record.sheet || {}).collectorPhone || '',
+          driverPhone: record.driverPhone
+            || (record.sheet || {}).driverPhone || '',
+          bundleSerials: normalizeBundleSerials((record.sheet || {}).bundleSerials),
+          remainingMoney: normalizeRemainingMoney((record.sheet || {}).remainingMoney),
+          ...sheetConditionFields(record),
+          sheet: { ...(record.sheet || {}), ...sheetConditionFields(record) },
         });
       }
 
@@ -756,7 +908,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search + bus condition) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
