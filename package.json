@@ -1,0 +1,1 @@
+{"description":"ETUS Sétif line 101 central server (subsidiary/central Android apps)","engines":{"node":">=18"},"main":"server.js","name":"line101-central-server","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
