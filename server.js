@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v6.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v7.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -40,6 +40,26 @@
  * stored value, so older apps never erase it; a field sent empty/null
  * clears it; an invalid non-empty busCondition keeps the stored value.
  * Old sheets/devices without the fields return empty strings.
+ * New in v7: the paper FEUILLE DE ROUTE (collector) and GRAPHIQUE DE
+ * ROUTE (driver) fields on collector sheets. Collector keys (inside the
+ * sheet object, top level also accepted): parkExitTime, serviceStartTime,
+ * serviceNumber, disabledPassengers (int), multiTripCards (int),
+ * internetCapacityStart, internetCapacityEnd. Nested driverSheet object
+ * (all strings): date, period, busNumber, line, kmDeparture, kmArrival,
+ * departureTime, commercialKmDeparture, stopTime, driverName, anomalies,
+ * chefDeParcName, gasoilLitres, commercialKmArrivalEnd. All are
+ * normalized (length caps; counts are non-negative ints), stored, and
+ * returned at top level and inside the sheet object in sheet list/detail.
+ * Merge rule (same spirit as v6): a field ABSENT from the payload keeps
+ * its stored value, so an older app never erases it — this now also
+ * covers bundleSerials/remainingMoney/bus/line when omitted. A field
+ * sent empty/null clears it (counts clear to 0; driverSheet:null clears
+ * the whole driver sheet, while driverSheet:{} keeps every sub-field,
+ * since each sub-field is absent). Invalid values (wrong type, unknown
+ * count) keep the stored value. Old sheets return empty strings, 0
+ * counts, and a driverSheet of empty strings. Sheet search (q) also
+ * matches serviceNumber and driverSheet driverName/anomalies/busNumber
+ * (Arabic spelling variants folded, as in /api/search).
  */
 const http = require('http');
 const fs = require('fs');
@@ -53,12 +73,18 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '6.0.0';
+const VERSION = '7.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
 const MAX_DRIVER_NOTE_CHARS = 1000;
 const MAX_INSPECTION_TIME_CHARS = 40;
+const MAX_SHEET_TIME_CHARS = 40;
+const MAX_SERVICE_NUMBER_CHARS = 40;
+const MAX_INTERNET_CAPACITY_CHARS = 40;
+const MAX_DRIVER_SHEET_TEXT_CHARS = 40;
+const MAX_ANOMALIES_CHARS = 1000;
+const MAX_SHEET_COUNT = 100000;
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
@@ -416,10 +442,152 @@ function normalizeRemainingMoney(v) {
   return String(v).trim().slice(0, 40);
 }
 
+// ---------- FEUILLE DE ROUTE + GRAPHIQUE DE ROUTE fields (v7) ----------
+// Collector string fields with their length caps. Times, the service
+// number and the internet capacities are kept exactly as written
+// (string form), like remainingMoney.
+const COLLECTOR_STRING_FIELDS = [
+  ['parkExitTime', MAX_SHEET_TIME_CHARS],
+  ['serviceStartTime', MAX_SHEET_TIME_CHARS],
+  ['serviceNumber', MAX_SERVICE_NUMBER_CHARS],
+  ['internetCapacityStart', MAX_INTERNET_CAPACITY_CHARS],
+  ['internetCapacityEnd', MAX_INTERNET_CAPACITY_CHARS],
+];
+// Collector count fields: non-negative integers.
+const COLLECTOR_COUNT_FIELDS = ['disabledPassengers', 'multiTripCards'];
+// Nested driverSheet fields (all strings): [key, maxChars, multiline].
+// anomalies is free text and keeps its line breaks, like driverNote.
+const DRIVER_SHEET_FIELDS = [
+  ['date', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['period', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['busNumber', MAX_BUS_NUMBER_CHARS, false],
+  ['line', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['kmDeparture', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['kmArrival', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['departureTime', MAX_SHEET_TIME_CHARS, false],
+  ['commercialKmDeparture', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['stopTime', MAX_SHEET_TIME_CHARS, false],
+  ['driverName', MAX_NAME_CHARS, false],
+  ['anomalies', MAX_ANOMALIES_CHARS, true],
+  ['chefDeParcName', MAX_NAME_CHARS, false],
+  ['gasoilLitres', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+  ['commercialKmArrivalEnd', MAX_DRIVER_SHEET_TEXT_CHARS, false],
+];
+
+function normalizeSheetText(v, maxChars, multiline) {
+  if (typeof v !== 'string' && typeof v !== 'number') return '';
+  let out = String(v);
+  if (multiline) {
+    out = out.replace(/\r\n?/g, '\n')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
+  } else {
+    out = out.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ');
+  }
+  return out.trim().slice(0, maxChars).trim();
+}
+// Parse a count: numbers and numeric strings (Arabic-Indic digits too).
+// Returns a non-negative int capped at MAX_SHEET_COUNT, or null when the
+// value is not a usable number at all (wrong type / non-numeric text).
+function parseSheetCount(v) {
+  let n = null;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    n = v;
+  } else if (typeof v === 'string') {
+    const ascii = v.trim()
+      .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
+    if (/^[+-]?\d+(\.\d+)?$/.test(ascii)) n = Number(ascii);
+  }
+  if (n == null) return null;
+  return Math.min(MAX_SHEET_COUNT, Math.max(0, Math.trunc(n)));
+}
+function normalizeSheetCount(v) {
+  const n = parseSheetCount(v);
+  return n == null ? 0 : n;
+}
+function emptyDriverSheet() {
+  const out = {};
+  for (const [key] of DRIVER_SHEET_FIELDS) out[key] = '';
+  return out;
+}
+// driverSheet of a stored/old record: every key present, empty strings
+// for anything missing or of the wrong type; unknown keys dropped.
+function normalizeDriverSheet(v) {
+  const out = emptyDriverSheet();
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    for (const [key, maxChars, multiline] of DRIVER_SHEET_FIELDS) {
+      out[key] = normalizeSheetText(v[key], maxChars, multiline);
+    }
+  }
+  return out;
+}
+// Which object carries a field: inside the sheet wins over top level
+// (the sheet object is the contract; top level is accepted as a courtesy).
+function sheetFieldSource(body, sheet, key) {
+  if (sheet && Object.prototype.hasOwnProperty.call(sheet, key)) return sheet;
+  if (body && Object.prototype.hasOwnProperty.call(body, key)) return body;
+  return null;
+}
+// Merge one v7 string field: absent = keep previous (older app must not
+// erase it); sent empty/null = clear; wrong type = keep previous.
+function mergedSheetText(body, sheet, key, previous, maxChars, multiline) {
+  const source = sheetFieldSource(body, sheet, key);
+  if (!source) return previous || '';
+  const raw = source[key];
+  if (raw == null || (typeof raw === 'string' && raw.trim() === '')) return '';
+  if (typeof raw !== 'string' && typeof raw !== 'number') return previous || '';
+  return normalizeSheetText(raw, maxChars, multiline);
+}
+// Merge one v7 count field: absent = keep previous; sent empty/null =
+// clear to 0; unusable value = keep previous.
+function mergedSheetCount(body, sheet, key, previous) {
+  const source = sheetFieldSource(body, sheet, key);
+  if (!source) return normalizeSheetCount(previous);
+  const raw = source[key];
+  if (raw == null || (typeof raw === 'string' && raw.trim() === '')) return 0;
+  const n = parseSheetCount(raw);
+  return n == null ? normalizeSheetCount(previous) : n;
+}
+// Merge the nested driverSheet: absent = keep the whole previous sheet;
+// null = clear it all; a non-object = keep previous; an object merges
+// per sub-field (absent sub-field keeps, empty sub-field clears).
+function mergedDriverSheet(body, sheet, previous) {
+  const source = sheetFieldSource(body, sheet, 'driverSheet');
+  if (!source) return normalizeDriverSheet(previous);
+  const raw = source.driverSheet;
+  if (raw == null) return emptyDriverSheet();
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return normalizeDriverSheet(previous);
+  }
+  const prev = normalizeDriverSheet(previous);
+  const out = {};
+  for (const [key, maxChars, multiline] of DRIVER_SHEET_FIELDS) {
+    out[key] = mergedSheetText(null, raw, key, prev[key], maxChars, multiline);
+  }
+  return out;
+}
+// All v7 fields of a stored sheet record (inside-sheet wins over record
+// level); old records return empty strings / 0 counts / empty driverSheet.
+function sheetV7Fields(record) {
+  const r = record || {};
+  const sh = r.sheet || {};
+  const pick = (key) => (Object.prototype.hasOwnProperty.call(sh, key) ? sh[key] : r[key]);
+  const out = {};
+  for (const [key, maxChars] of COLLECTOR_STRING_FIELDS) {
+    out[key] = normalizeSheetText(pick(key), maxChars, false);
+  }
+  for (const key of COLLECTOR_COUNT_FIELDS) {
+    out[key] = normalizeSheetCount(pick(key));
+  }
+  out.driverSheet = normalizeDriverSheet(pick('driverSheet'));
+  return out;
+}
+
 // Summary fields lifted from the sheet, plus the full sheet object.
 function sheetSummary(record) {
   const s = record.sheet || {};
   const condition = sheetConditionFields(record);
+  const v7 = sheetV7Fields(record);
   return {
     id: s.id,
     deviceCode: record.deviceCode,
@@ -436,11 +604,12 @@ function sheetSummary(record) {
     driverPhone: record.driverPhone || s.driverPhone || '', 
     bundleSerials: normalizeBundleSerials(s.bundleSerials),
     remainingMoney: normalizeRemainingMoney(s.remainingMoney),
+    ...v7,
     ...condition,
     bundles: Array.isArray(s.bundles) ? s.bundles : [],
     trips101: Array.isArray(s.trips101) ? s.trips101 : [],
     tripsStation: Array.isArray(s.tripsStation) ? s.tripsStation : [],
-    sheet: { ...s, ...condition },
+    sheet: { ...s, ...v7, ...condition },
   };
 }
 
@@ -808,9 +977,34 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'sheet.id required' });
         }
         const id = String(sheet.id);
-        sheet.bundleSerials = normalizeBundleSerials(sheet.bundleSerials);
-        sheet.remainingMoney = normalizeRemainingMoney(sheet.remainingMoney);
         const prevSheet = db.sheets[id] || {};
+        const prevInner = prevSheet.sheet || {};
+        // bundleSerials/remainingMoney: absent keeps the stored value
+        // (an older payload must not erase them); sent empty clears.
+        if (Object.prototype.hasOwnProperty.call(sheet, 'bundleSerials')) {
+          sheet.bundleSerials = Array.isArray(sheet.bundleSerials)
+            ? normalizeBundleSerials(sheet.bundleSerials)
+            : normalizeBundleSerials(prevInner.bundleSerials);
+        } else {
+          sheet.bundleSerials = normalizeBundleSerials(prevInner.bundleSerials);
+        }
+        if (Object.prototype.hasOwnProperty.call(sheet, 'remainingMoney')) {
+          sheet.remainingMoney = normalizeRemainingMoney(sheet.remainingMoney);
+        } else {
+          sheet.remainingMoney = normalizeRemainingMoney(prevInner.remainingMoney);
+        }
+        // v7 FEUILLE/GRAPHIQUE fields: absent keeps previous, explicit
+        // empty clears (see mergedSheetText/Count/DriverSheet above).
+        const prevV7 = sheetV7Fields(prevSheet);
+        const v7 = {};
+        for (const [key, maxChars] of COLLECTOR_STRING_FIELDS) {
+          v7[key] = mergedSheetText(body, sheet, key, prevV7[key], maxChars, false);
+        }
+        for (const key of COLLECTOR_COUNT_FIELDS) {
+          v7[key] = mergedSheetCount(body, sheet, key, prevV7[key]);
+        }
+        v7.driverSheet = mergedDriverSheet(body, sheet, prevV7.driverSheet);
+        Object.assign(sheet, v7);
         // v6 bus condition: top level wins over inside-sheet; absent in
         // both keeps the stored value (older payload must not erase it).
         const prevCondition = sheetConditionFields(prevSheet);
@@ -831,12 +1025,19 @@ const server = http.createServer(async (req, res) => {
           busCondition: condition.busCondition,
           driverNote: condition.driverNote,
           inspectionTime: condition.inspectionTime,
+          ...v7,
           deviceCode: body.deviceCode,
-          bus: body.bus != null ? body.bus : null,
-          // v14 sends no line: body.line, else sheet.line, else "101".
+          // Absent bus keeps the stored one instead of blanking it.
+          bus: body.bus != null ? body.bus : (prevSheet.bus != null ? prevSheet.bus : null),
+          // v14 sends no line: body.line, else sheet.line, else the
+          // stored line, else "101".
           line: isValidLine(body.line)
             ? String(body.line).trim()
-            : normalizeLine(sheet.line),
+            : (isValidLine(sheet.line)
+              ? String(sheet.line).trim()
+              : (isValidLine(prevSheet.line)
+                ? String(prevSheet.line).trim()
+                : '101')),
           receivedAt: nowIso(),
           sheet: sheet,
         };
@@ -852,6 +1053,7 @@ const server = http.createServer(async (req, res) => {
       // GET /api/sheets?q=...&line=101
       if (method === 'GET' && pathname === '/api/sheets') {
         const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const qNorm = normalizeArabicName(q);
         const lineParam = url.searchParams.get('line');
         let records = Object.values(db.sheets);
         if (lineParam != null && lineParam !== '') {
@@ -860,10 +1062,23 @@ const server = http.createServer(async (req, res) => {
         if (q) {
           records = records.filter((r) => {
             const s = r.sheet || {};
+            const v7 = sheetV7Fields(r);
+            const ds = v7.driverSheet;
             const hay = [s.collector, s.driver, s.date, s.period, r.deviceCode,
-              s.remainingMoney, ...(Array.isArray(s.bundleSerials) ? s.bundleSerials : [])]
+              r.bus, sheetLine(r), s.remainingMoney,
+              v7.serviceNumber, v7.parkExitTime, v7.serviceStartTime,
+              v7.internetCapacityStart, v7.internetCapacityEnd,
+              ds.driverName, ds.anomalies, ds.busNumber, ds.line,
+              ds.chefDeParcName,
+              ...(Array.isArray(s.bundleSerials) ? s.bundleSerials : [])]
               .map((v) => (v == null ? '' : String(v).toLowerCase()));
-            return hay.some((h) => h.includes(q));
+            if (hay.some((h) => h.includes(q))) return true;
+            // Arabic spelling variants (ة/ه, ي/ى, diacritics) folded,
+            // every query token must appear somewhere in the sheet.
+            if (!qNorm) return false;
+            const hayNorm = normalizeArabicName(hay.join(' '));
+            return qNorm.split(' ').filter(Boolean)
+              .every((t) => hayNorm.indexOf(t) !== -1);
           });
         }
         const sheets = records
@@ -889,8 +1104,13 @@ const server = http.createServer(async (req, res) => {
             || (record.sheet || {}).driverPhone || '',
           bundleSerials: normalizeBundleSerials((record.sheet || {}).bundleSerials),
           remainingMoney: normalizeRemainingMoney((record.sheet || {}).remainingMoney),
+          ...sheetV7Fields(record),
           ...sheetConditionFields(record),
-          sheet: { ...(record.sheet || {}), ...sheetConditionFields(record) },
+          sheet: {
+            ...(record.sheet || {}),
+            ...sheetV7Fields(record),
+            ...sheetConditionFields(record),
+          },
         });
       }
 
@@ -908,7 +1128,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search + bus condition) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search + bus condition + feuille/graphique de route) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');

@@ -1,4 +1,5 @@
-# v6.0.0: all ETUS Sétif lines + staff + names/phones + search + driver bus-condition fields.
+# v7.0.0: all ETUS Sétif lines + staff + names/phones + search + driver bus-condition fields
+# + FEUILLE DE ROUTE collector fields and nested GRAPHIQUE DE ROUTE driverSheet on sheets.
 # Render Blueprint (optional). You can also create the Web Service by hand
 # in the Render dashboard — see README.md. Set CENTRAL_CODE yourself in the
 # dashboard (Environment tab); never commit a real secret code here.
