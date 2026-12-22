@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v7.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v8.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -60,6 +60,24 @@
  * counts, and a driverSheet of empty strings. Sheet search (q) also
  * matches serviceNumber and driverSheet driverName/anomalies/busNumber
  * (Arabic spelling variants folded, as in /api/search).
+ * New in v8: LE RESTE correction. LE RESTE is the bundles REMAINING at
+ * the end of work, not money. Sheets accept remainingBundles (array of
+ * remaining bundle serials exactly as written; a plain count or a
+ * separated string is also accepted), remainingBundlesCount, cashMoney
+ * (النقد, kept as written), and bundleValue/total/difference if sent
+ * (aliases totalMoney/resteTotal, resteDifference). One bundle =
+ * 2000 DZD and bundles value + cash should total 18000 DZD, so the
+ * server recomputes bundleValue = count x 2000, total and
+ * difference = total - 18000 whenever the inputs are known, and
+ * returns remainingBundles/remainingBundlesCount/cashMoney/
+ * bundleValue/total/difference (top level and inside the sheet) in
+ * sheet list/detail; sheet search also matches the remaining serials
+ * and cash. Backward compatible: old remainingMoney maps to cashMoney
+ * (and remainingMoney is kept in sync with the cash for old central
+ * apps); a field ABSENT from an old payload keeps its stored value, so
+ * old payloads never erase the new fields; a field sent empty/null
+ * clears it. Unknown remaining bundles return null (not []), so an
+ * old sheet is never mistaken for "0 bundles remaining".
  */
 const http = require('http');
 const fs = require('fs');
@@ -73,7 +91,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '7.0.0';
+const VERSION = '8.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -437,9 +455,227 @@ function normalizeBundleSerials(v) {
 }
 
 // Remaining money (باقي المال): kept as written, string form.
+// v8: this legacy field is really the CASH (النقد); it maps to
+// cashMoney and is kept in sync with it for old central apps.
 function normalizeRemainingMoney(v) {
   if (v == null) return '';
   return String(v).trim().slice(0, 40);
+}
+
+// ---------- LE RESTE correction (v8) ----------
+// LE RESTE = bundles remaining at end of work. Bundle = 2000 DZD,
+// bundles value + cash should = 18000 DZD.
+const BUNDLE_VALUE_DZD = 2000;
+const EXPECTED_TOTAL_DZD = 18000;
+const MAX_REMAINING_BUNDLES = 64;
+
+// Parse a money value: number, or string like "4 000 DA" / "4000 دج".
+// Returns a finite number or null when unusable.
+function parseMoneyValue(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'string') return null;
+  let t = v.trim()
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+    .replace(/دج/g, ' ')
+    .replace(/\b(da|dzd|dinars?)\b/gi, ' ')
+    .replace(/[\s\u00A0\u202F_']/g, '');
+  if (/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, '');
+  else if (/^[+-]?\d+,\d{1,2}$/.test(t)) t = t.replace(',', '.');
+  if (!/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+// Cash (النقد): kept as written, string form, like remainingMoney.
+// Returns null for a wrong type (meaning: keep previous).
+function normalizeCashMoney(v) {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  return String(v).trim().slice(0, 40);
+}
+// Remaining bundles input -> { serials, count } or null when invalid.
+// Array = serials exactly as written (objects with .serial accepted),
+// count = array length (empty array = explicitly 0 remaining).
+// Number / numeric string = count only. Other string = serials
+// separated by commas/spaces.
+function normalizeRemainingBundles(v) {
+  if (Array.isArray(v)) {
+    const serials = [];
+    for (const item of v.slice(0, MAX_REMAINING_BUNDLES)) {
+      let serial = '';
+      if (item && typeof item === 'object') {
+        serial = String(item.serial != null ? item.serial
+          : (item.number != null ? item.number : '')).trim();
+      } else if (item != null) {
+        serial = String(item).trim();
+      }
+      if (serial) serials.push(serial.slice(0, 40));
+    }
+    return { serials, count: Math.min(v.length, MAX_REMAINING_BUNDLES) };
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return { serials: null, count: Math.max(0, Math.round(v)) };
+  }
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) return { serials: null, count: null }; // sent empty = clear
+    if (/^\d+$/.test(t)) return { serials: null, count: parseInt(t, 10) };
+    const serials = t.split(/[,،;\s]+/).filter(Boolean)
+      .slice(0, MAX_REMAINING_BUNDLES).map((x) => x.slice(0, 40));
+    return { serials, count: serials.length };
+  }
+  return null;
+}
+function normalizeResteCount(v) {
+  const n = parseMoneyValue(v);
+  return n == null ? null : Math.max(0, Math.round(n));
+}
+// All v8 LE RESTE fields of a stored record, derived consistently:
+// inside-sheet wins over record level; old records (only
+// remainingMoney) map it to cashMoney with remainingBundles null.
+function resteFields(record) {
+  const r = record || {};
+  const sh = r.sheet || {};
+  const pick = (key) => (Object.prototype.hasOwnProperty.call(sh, key)
+    ? sh[key] : r[key]);
+  let serials = null;
+  let count = null;
+  const rb = pick('remainingBundles');
+  if (rb != null) {
+    const norm = normalizeRemainingBundles(rb);
+    if (norm) { serials = norm.serials; count = norm.count; }
+  }
+  const countField = normalizeResteCount(pick('remainingBundlesCount'));
+  if (countField != null && (count == null || countField > count)) {
+    count = countField;
+  }
+  let cashMoney = normalizeCashMoney(pick('cashMoney'));
+  if (cashMoney == null || cashMoney === '') {
+    cashMoney = normalizeRemainingMoney(pick('remainingMoney'));
+  }
+  const cash = parseMoneyValue(cashMoney);
+  let bundleValue = parseMoneyValue(pick('bundleValue'));
+  if (count != null) {
+    bundleValue = count * BUNDLE_VALUE_DZD;
+  } else if (bundleValue != null && bundleValue >= 0) {
+    count = Math.round(bundleValue / BUNDLE_VALUE_DZD);
+  }
+  let total = parseMoneyValue(pick('total'));
+  if (total == null) total = parseMoneyValue(pick('totalMoney'));
+  if (bundleValue != null && cash != null) total = bundleValue + cash;
+  let difference = parseMoneyValue(pick('difference'));
+  if (total != null) difference = total - EXPECTED_TOTAL_DZD;
+  return {
+    remainingBundles: serials,
+    remainingBundlesCount: count,
+    cashMoney,
+    bundleValue,
+    total,
+    totalMoney: total,
+    difference,
+    remainingMoney: cashMoney,
+  };
+}
+// First source (sheet, then body) carrying any of the alias keys.
+function resteFieldSource(body, sheet, keys) {
+  for (const key of keys) {
+    if (sheet && Object.prototype.hasOwnProperty.call(sheet, key)) {
+      return { source: sheet, key };
+    }
+  }
+  for (const key of keys) {
+    if (body && Object.prototype.hasOwnProperty.call(body, key)) {
+      return { source: body, key };
+    }
+  }
+  return null;
+}
+// Merge the v8 fields from a POST payload over the previous record.
+// Absent = keep previous (old payload never erases new fields);
+// sent empty/null = clear; invalid type = keep previous.
+// Legacy remainingMoney (without cashMoney) maps to cashMoney.
+function mergedResteFields(body, sheet, prevRecord) {
+  const prev = resteFields(prevRecord);
+  let serials = prev.remainingBundles;
+  let count = prev.remainingBundlesCount;
+  const rbHit = resteFieldSource(body, sheet,
+    ['remainingBundles', 'remainingBundleSerials']);
+  if (rbHit) {
+    const raw = rbHit.source[rbHit.key];
+    if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
+      serials = null; count = null;
+    } else {
+      const norm = normalizeRemainingBundles(raw);
+      if (norm) {
+        if (norm.serials != null) serials = norm.serials;
+        count = norm.count;
+        if (norm.serials == null && norm.count != null
+            && Array.isArray(serials) && serials.length > norm.count) {
+          serials = serials.slice(0, norm.count);
+        }
+      }
+    }
+  }
+  const countHit = resteFieldSource(body, sheet,
+    ['remainingBundlesCount', 'remainingBundleCount']);
+  if (countHit) {
+    const raw = countHit.source[countHit.key];
+    if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
+      count = null;
+    } else {
+      const c = normalizeResteCount(raw);
+      if (c != null) count = c;
+    }
+  }
+  let cashMoney = prev.cashMoney;
+  const cashHit = resteFieldSource(body, sheet, ['cashMoney', 'cash']);
+  const legacyHit = resteFieldSource(body, sheet, ['remainingMoney']);
+  if (cashHit) {
+    const raw = cashHit.source[cashHit.key];
+    if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
+      cashMoney = '';
+    } else {
+      const norm = normalizeCashMoney(raw);
+      if (norm != null) cashMoney = norm;
+    }
+  } else if (legacyHit) {
+    // Old payload: remainingMoney is the cash.
+    cashMoney = normalizeRemainingMoney(legacyHit.source[legacyHit.key]);
+  }
+  const moneyField = (keys, previous) => {
+    const hit = resteFieldSource(body, sheet, keys);
+    if (!hit) return previous;
+    const raw = hit.source[hit.key];
+    if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
+      return null;
+    }
+    const n = parseMoneyValue(raw);
+    return n == null ? previous : n;
+  };
+  let bundleValue = moneyField(
+    ['bundleValue', 'remainingBundlesValue', 'bundlesValue'],
+    prev.bundleValue);
+  let total = moneyField(['total', 'totalMoney', 'resteTotal'], prev.total);
+  let difference = moneyField(
+    ['difference', 'resteDifference', 'totalDifference'], prev.difference);
+  // Recompute from the known inputs: bundle 2000, expected total 18000.
+  const cash = parseMoneyValue(cashMoney);
+  if (count != null) {
+    bundleValue = count * BUNDLE_VALUE_DZD;
+  } else if (bundleValue != null && bundleValue >= 0) {
+    count = Math.round(bundleValue / BUNDLE_VALUE_DZD);
+  }
+  if (bundleValue != null && cash != null) total = bundleValue + cash;
+  if (total != null) difference = total - EXPECTED_TOTAL_DZD;
+  return {
+    remainingBundles: serials,
+    remainingBundlesCount: count,
+    cashMoney,
+    bundleValue,
+    total,
+    totalMoney: total,
+    difference,
+    remainingMoney: cashMoney,
+  };
 }
 
 // ---------- FEUILLE DE ROUTE + GRAPHIQUE DE ROUTE fields (v7) ----------
@@ -588,6 +824,7 @@ function sheetSummary(record) {
   const s = record.sheet || {};
   const condition = sheetConditionFields(record);
   const v7 = sheetV7Fields(record);
+  const reste = resteFields(record);
   return {
     id: s.id,
     deviceCode: record.deviceCode,
@@ -603,13 +840,13 @@ function sheetSummary(record) {
     collectorPhone: record.collectorPhone || s.collectorPhone || '',
     driverPhone: record.driverPhone || s.driverPhone || '', 
     bundleSerials: normalizeBundleSerials(s.bundleSerials),
-    remainingMoney: normalizeRemainingMoney(s.remainingMoney),
+    ...reste,
     ...v7,
     ...condition,
     bundles: Array.isArray(s.bundles) ? s.bundles : [],
     trips101: Array.isArray(s.trips101) ? s.trips101 : [],
     tripsStation: Array.isArray(s.tripsStation) ? s.tripsStation : [],
-    sheet: { ...s, ...v7, ...condition },
+    sheet: { ...s, ...reste, ...v7, ...condition },
   };
 }
 
@@ -979,8 +1216,8 @@ const server = http.createServer(async (req, res) => {
         const id = String(sheet.id);
         const prevSheet = db.sheets[id] || {};
         const prevInner = prevSheet.sheet || {};
-        // bundleSerials/remainingMoney: absent keeps the stored value
-        // (an older payload must not erase them); sent empty clears.
+        // bundleSerials: absent keeps the stored value (an older
+        // payload must not erase it); sent empty clears.
         if (Object.prototype.hasOwnProperty.call(sheet, 'bundleSerials')) {
           sheet.bundleSerials = Array.isArray(sheet.bundleSerials)
             ? normalizeBundleSerials(sheet.bundleSerials)
@@ -988,11 +1225,11 @@ const server = http.createServer(async (req, res) => {
         } else {
           sheet.bundleSerials = normalizeBundleSerials(prevInner.bundleSerials);
         }
-        if (Object.prototype.hasOwnProperty.call(sheet, 'remainingMoney')) {
-          sheet.remainingMoney = normalizeRemainingMoney(sheet.remainingMoney);
-        } else {
-          sheet.remainingMoney = normalizeRemainingMoney(prevInner.remainingMoney);
-        }
+        // v8 LE RESTE + cash: absent keeps previous (old payloads
+        // never erase the new fields); old remainingMoney maps to
+        // cashMoney. Computed bundleValue/total/difference included.
+        const reste = mergedResteFields(body, sheet, prevSheet);
+        Object.assign(sheet, reste);
         // v7 FEUILLE/GRAPHIQUE fields: absent keeps previous, explicit
         // empty clears (see mergedSheetText/Count/DriverSheet above).
         const prevV7 = sheetV7Fields(prevSheet);
@@ -1025,6 +1262,7 @@ const server = http.createServer(async (req, res) => {
           busCondition: condition.busCondition,
           driverNote: condition.driverNote,
           inspectionTime: condition.inspectionTime,
+          ...reste,
           ...v7,
           deviceCode: body.deviceCode,
           // Absent bus keeps the stored one instead of blanking it.
@@ -1064,8 +1302,11 @@ const server = http.createServer(async (req, res) => {
             const s = r.sheet || {};
             const v7 = sheetV7Fields(r);
             const ds = v7.driverSheet;
+            const reste = resteFields(r);
             const hay = [s.collector, s.driver, s.date, s.period, r.deviceCode,
-              r.bus, sheetLine(r), s.remainingMoney,
+              r.bus, sheetLine(r), reste.cashMoney, reste.remainingMoney,
+              ...(Array.isArray(reste.remainingBundles)
+                ? reste.remainingBundles : []),
               v7.serviceNumber, v7.parkExitTime, v7.serviceStartTime,
               v7.internetCapacityStart, v7.internetCapacityEnd,
               ds.driverName, ds.anomalies, ds.busNumber, ds.line,
@@ -1103,11 +1344,12 @@ const server = http.createServer(async (req, res) => {
           driverPhone: record.driverPhone
             || (record.sheet || {}).driverPhone || '',
           bundleSerials: normalizeBundleSerials((record.sheet || {}).bundleSerials),
-          remainingMoney: normalizeRemainingMoney((record.sheet || {}).remainingMoney),
+          ...resteFields(record),
           ...sheetV7Fields(record),
           ...sheetConditionFields(record),
           sheet: {
             ...(record.sheet || {}),
+            ...resteFields(record),
             ...sheetV7Fields(record),
             ...sheetConditionFields(record),
           },
@@ -1128,7 +1370,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search + bus condition + feuille/graphique de route) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');

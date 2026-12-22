@@ -1,5 +1,5 @@
 {
-  "description": "ETUS Sétif central server for all lines (101-109) and staff (drivers/collectors with phones), name search for current bus assignment, collector sheets with eight bundle serials, remaining money, driver bus-condition fields (busCondition/driverNote/inspectionTime, also on bus heartbeat), and v7 FEUILLE DE ROUTE collector fields (parkExitTime/serviceStartTime/serviceNumber/disabledPassengers/multiTripCards/internetCapacityStart/internetCapacityEnd) plus nested GRAPHIQUE DE ROUTE driverSheet, backward compatible with the v14 line-101 subsidiary app (omitted fields never erase stored values)",
+  "description": "ETUS Sétif central server for all lines (101-109) and staff (drivers/collectors with phones), name search for current bus assignment, collector sheets with eight bundle serials, driver bus-condition fields, FEUILLE DE ROUTE collector fields plus nested GRAPHIQUE DE ROUTE driverSheet, and v8 LE RESTE correction: remainingBundles (remaining bundle serials/count at end of work, not money), cashMoney (النقد; old remainingMoney maps to it), bundleValue/total/difference (bundle 2000 DZD, bundles+cash should total 18000 DZD), backward compatible with old subsidiary apps (omitted fields never erase stored values)",
   "engines": {
     "node": ">=18"
   },
@@ -9,5 +9,5 @@
   "scripts": {
     "start": "node server.js"
   },
-  "version": "7.0.0"
+  "version": "8.0.0"
 }
