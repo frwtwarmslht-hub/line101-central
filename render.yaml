@@ -1,6 +1,10 @@
-# v8.0.0: all ETUS Sétif lines + staff + names/phones + search + driver bus-condition fields
-# + FEUILLE DE ROUTE / GRAPHIQUE DE ROUTE sheet fields + LE RESTE correction
-# (remainingBundles = remaining bundles, cashMoney = cash, bundle 2000 DZD, total 18000 DZD).
+# v9.1.0: line 107 termini corrected (المحطة البرية ↔ حي 75 مسكن (عين أرنات));
+# v9.0.0: all ETUS Sétif lines (incl. 106C) + staff + names/phones + search
+# + driver bus-condition fields + FEUILLE DE ROUTE / GRAPHIQUE DE ROUTE sheet
+# fields + LE RESTE correction (remainingBundles = remaining bundles,
+# cashMoney = cash, bundle 2000 DZD, total 18000 DZD)
+# + public read-only passenger endpoints without secret (GET /public/lines,
+# GET /public/buses?line=...; whitelist fields only, no names/phones/sheets).
 # Render Blueprint (optional). You can also create the Web Service by hand
 # in the Render dashboard — see README.md. Set CENTRAL_CODE yourself in the
 # dashboard (Environment tab); never commit a real secret code here.

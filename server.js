@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v8.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v9.1.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -78,6 +78,21 @@
  * old payloads never erase the new fields; a field sent empty/null
  * clears it. Unknown remaining bundles return null (not []), so an
  * old sheet is never mistaken for "0 bundles remaining".
+ * New in v9: public, read-only passenger endpoints WITHOUT the secret:
+ * GET /public/lines and GET /public/buses?line=101 (line omitted = all
+ * lines). Public buses are built from an explicit whitelist — only
+ * {line, busNumber, lat, lon, speedKmh, direction, nextStation,
+ * running, lastSeen, ageSeconds, stale} — so names, phones, sheets,
+ * deviceCode and notes can never leak. Only buses with a bus number
+ * and numeric lat/lon seen within the last 30 minutes are shown,
+ * deduped by line+busNumber keeping the freshest heartbeat;
+ * stale=true when the heartbeat is older than 120 seconds. Line 106C
+ * added to LINES (termini not yet confirmed, left empty): isValidLine
+ * now accepts it, so subsidiary heartbeats/sheets and staff records
+ * for 106C are stored as 106C instead of falling back to the previous
+ * line / "101". Everything under /api/* still requires the secret.
+ * New in v9.1: line 107 termini corrected to المحطة البرية ↔
+ * حي 75 مسكن (عين أرنات) (was سطيف ↔ قجال). No other shape changes.
  */
 const http = require('http');
 const fs = require('fs');
@@ -91,7 +106,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '8.0.0';
+const VERSION = '9.1.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -112,7 +127,8 @@ const LINES = [
   { ref: '105', from: '', to: '' },
   { ref: '106A', from: '', to: '' },
   { ref: '106B', from: '', to: '' },
-  { ref: '107', from: 'سطيف', to: 'قجال' },
+  { ref: '106C', from: '', to: '' },
+  { ref: '107', from: 'المحطة البرية', to: 'حي 75 مسكن (عين أرنات)' },
   { ref: '108', from: 'محطة المسافرين', to: 'شوف لكداد' },
   { ref: '109', from: 'سطيف', to: 'عين أرنات' },
 ];
@@ -161,7 +177,7 @@ function saveDb() {
 }
 
 // ---------- helpers ----------
-function sendJson(res, status, obj) {
+function sendJson(res, status, obj, extraHeaders) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -169,6 +185,7 @@ function sendJson(res, status, obj) {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, x-central-code',
+    ...(extraHeaders || {}),
   });
   res.end(body);
 }
@@ -441,6 +458,76 @@ function busView(device) {
     line: deviceLine(d),
     lastSeen: d.lastSeen || null,
   };
+}
+
+// ---------- public passenger view (v9, no secret) ----------
+// Built field-by-field from a whitelist: NEVER spread a device record
+// here, or names/phones/deviceCode/notes would leak to passengers.
+const PUBLIC_STALE_AFTER_SECONDS = 120;
+const PUBLIC_MAX_AGE_SECONDS = 30 * 60;
+// direction/nextStation: keep a finite number as sent, clean and cap a
+// string, anything else (object/array/bool) becomes null.
+function publicScalar(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  return cleanShortText(v, 80);
+}
+// Public buses, optionally for one line (null = all lines). Only buses
+// with a bus number (the primary reference passengers see), numeric
+// in-range lat/lon and a parseable lastSeen within the last 30 minutes;
+// deduped by line+busNumber keeping the freshest eligible heartbeat
+// (two phones reporting the same bus show once). Sorted by line order
+// in LINES, then bus number.
+function publicBuses(lineFilter, nowMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const byKey = new Map(); // line\0busNumber -> { lastSeenMs, bus }
+  for (const device of Object.values(db.devices)) {
+    const d = device || {};
+    const line = deviceLine(d);
+    if (lineFilter && line !== lineFilter) continue;
+    const busNumber = firstCleanText([d.busNumber, d.bus], MAX_BUS_NUMBER_CHARS);
+    if (!busNumber) continue;
+    if (typeof d.lat !== 'number' || !Number.isFinite(d.lat)
+        || d.lat < -90 || d.lat > 90) continue;
+    if (typeof d.lon !== 'number' || !Number.isFinite(d.lon)
+        || d.lon < -180 || d.lon > 180) continue;
+    const lastSeenMs = Date.parse(d.lastSeen);
+    if (!Number.isFinite(lastSeenMs)) continue;
+    const ageSeconds = Math.max(0, Math.floor((now - lastSeenMs) / 1000));
+    if (ageSeconds > PUBLIC_MAX_AGE_SECONDS) continue;
+    const key = line + '\u0000' + busNumber;
+    const existing = byKey.get(key);
+    if (existing && existing.lastSeenMs >= lastSeenMs) continue;
+    byKey.set(key, {
+      lastSeenMs,
+      bus: {
+        line,
+        busNumber,
+        lat: d.lat,
+        lon: d.lon,
+        speedKmh: (typeof d.speedKmh === 'number'
+          && Number.isFinite(d.speedKmh) && d.speedKmh >= 0)
+          ? d.speedKmh : null,
+        direction: publicScalar(d.direction),
+        nextStation: publicScalar(d.nextStation),
+        running: typeof d.running === 'boolean' ? d.running : null,
+        lastSeen: d.lastSeen,
+        ageSeconds,
+        stale: ageSeconds > PUBLIC_STALE_AFTER_SECONDS,
+      },
+    });
+  }
+  const lineRank = (ref) => {
+    const i = LINES.findIndex((l) => l.ref === ref);
+    return i === -1 ? LINES.length : i;
+  };
+  return [...byKey.values()]
+    .map((entry) => entry.bus)
+    .sort((a, b) => {
+      const byLine = lineRank(a.line) - lineRank(b.line);
+      if (byLine !== 0) return byLine;
+      return String(a.busNumber).localeCompare(
+        String(b.busNumber), undefined, { numeric: true });
+    });
 }
 
 // The collector's eight bundle serials, exactly as written (letters+digits).
@@ -876,6 +963,36 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/') {
       return sendJson(res, 200, { ok: true, service: 'line101-central-server', version: VERSION });
+    }
+
+    // Public passenger endpoints (v9): read-only, NO secret required.
+    // Responses come only from the publicBuses whitelist / LINES, so no
+    // names, phones, sheets, deviceCode or notes are ever exposed.
+    // GET /public/lines — every line, with the count of buses currently
+    // visible to passengers on it (same rules as /public/buses).
+    if (method === 'GET' && pathname === '/public/lines') {
+      const counts = {};
+      for (const bus of publicBuses(null)) {
+        counts[bus.line] = (counts[bus.line] || 0) + 1;
+      }
+      const lines = LINES.map((l) => ({
+        ref: l.ref,
+        from: l.from,
+        to: l.to,
+        busCount: counts[l.ref] || 0,
+      }));
+      return sendJson(res, 200, { lines }, { 'Cache-Control': 'no-store' });
+    }
+    // GET /public/buses?line=101 — line omitted/empty = all lines.
+    // An unknown line simply matches no buses (same convention as the
+    // /api list filters), it is not an error.
+    if (method === 'GET' && pathname === '/public/buses') {
+      const lineParam = url.searchParams.get('line');
+      const line = lineParam != null && lineParam.trim() !== ''
+        ? lineParam.trim()
+        : null;
+      return sendJson(res, 200, { buses: publicBuses(line) },
+        { 'Cache-Control': 'no-store' });
     }
 
     // Everything under /api/* requires the central code.
@@ -1370,7 +1487,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
