@@ -129,7 +129,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '11.0.0';
+const VERSION = '12.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -1444,6 +1444,7 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(body.points)) {
           for (const pt of body.points.slice(0, 2000)) {
             if (!Array.isArray(pt) || pt.length < 2) continue;
+            if (pt[0] === null || pt[1] === null) { pts.push([null, null]); continue; }
             const lat = Number(pt[0]), lon = Number(pt[1]);
             if (!isFinite(lat) || !isFinite(lon)) continue;
             if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
