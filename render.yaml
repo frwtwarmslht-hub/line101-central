@@ -1,4 +1,5 @@
-# v9.1.0: line 107 termini corrected (المحطة البرية ↔ حي 75 مسكن (عين أرنات));
+# v10.0.0: worker profiles + company documents/inbox/ack (secret /api/*;
+# public endpoints unchanged, no names). v9.1.0: line 107 termini corrected (المحطة البرية ↔ حي 75 مسكن (عين أرنات));
 # v9.0.0: all ETUS Sétif lines (incl. 106C) + staff + names/phones + search
 # + driver bus-condition fields + FEUILLE DE ROUTE / GRAPHIQUE DE ROUTE sheet
 # fields + LE RESTE correction (remainingBundles = remaining bundles,

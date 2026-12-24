@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v9.1.0
+ * ETUS Sétif — Central Server (all lines + staff) — v10.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -93,6 +93,29 @@
  * line / "101". Everything under /api/* still requires the secret.
  * New in v9.1: line 107 termini corrected to المحطة البرية ↔
  * حي 75 مسكن (عين أرنات) (was سطيف ↔ قجال). No other shape changes.
+ * New in v10: worker profiles + company documents (all under /api/*,
+ * secret required; public endpoints unchanged, still no names).
+ * POST /api/profile upserts a worker profile by phoneCode
+ * {phoneCode, firstName, surname, phone, role:"collector"|"driver",
+ * line, busNumber, photo(base64 jpeg)}; a field absent or sent empty
+ * keeps its stored value (photo included), so old/partial payloads
+ * never erase a profile. GET /api/profiles?q= lists profiles with
+ * Arabic-normalized search like /api/search. POST /api/documents
+ * creates a company document {targetType:"worker"|"line"|"bus"|"all",
+ * targetPhoneCode, line, busNumber, kind:"summons"|"document"|"notice",
+ * title, body, sender}; recipients are resolved from profiles at send
+ * time (worker = that phoneCode even with no profile yet, line/bus =
+ * matching profiles, all = every profile) and stored as deliveries
+ * [{phoneCode, firstName, surname, status:"sent", deliveredAt:null,
+ * readAt:null, ackAt:null}]. GET /api/documents lists them newest
+ * first with deliveries. GET /api/inbox?phoneCode=X returns that
+ * worker's documents (each with myStatus) and marks sent deliveries
+ * delivered. POST /api/documents/ack {id, phoneCode,
+ * action:"read"|"acknowledge"} stamps readAt/ackAt and status
+ * ("read"/"acknowledged", idempotent). A heartbeat whose phoneCode
+ * matches a profile refreshes that profile's lastSeen and, when sent,
+ * its line/busNumber. Old data.json files without profiles/documents
+ * load with empty collections.
  */
 const http = require('http');
 const fs = require('fs');
@@ -106,7 +129,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '9.1.0';
+const VERSION = '11.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -118,6 +141,11 @@ const MAX_INTERNET_CAPACITY_CHARS = 40;
 const MAX_DRIVER_SHEET_TEXT_CHARS = 40;
 const MAX_ANOMALIES_CHARS = 1000;
 const MAX_SHEET_COUNT = 100000;
+const MAX_PHONE_CODE_CHARS = 64;
+const MAX_PROFILE_PHOTO_CHARS = 1500 * 1024; // base64 jpeg, within MAX_BODY
+const MAX_DOC_TITLE_CHARS = 200;
+const MAX_DOC_BODY_CHARS = 10000;
+const MAX_DOC_SENDER_CHARS = 80;
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
@@ -136,7 +164,7 @@ const LINE_REFS = new Set(LINES.map((l) => l.ref));
 const STAFF_ROLES = ['سائق', 'قابض'];
 
 // ---------- storage ----------
-let db = { devices: {}, sheets: {}, staff: {} };
+let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {} };
 
 function loadDb() {
   try {
@@ -146,13 +174,18 @@ function loadDb() {
       db.devices = (parsed.devices && typeof parsed.devices === 'object') ? parsed.devices : {};
       db.sheets = (parsed.sheets && typeof parsed.sheets === 'object') ? parsed.sheets : {};
       // Old (v1/v14-era) data.json has no staff key: default to {}.
-      db.staff = (parsed.staff && typeof parsed.staff === 'object') ? parsed.staff : {};
+      db.staff = (parsed.staff && typeof parsed.staff === 'object' && !Array.isArray(parsed.staff)) ? parsed.staff : {};
+      // Pre-v10 data.json has no profiles/documents keys: default to {}.
+      db.profiles = (parsed.profiles && typeof parsed.profiles === 'object' && !Array.isArray(parsed.profiles)) ? parsed.profiles : {};
+      db.documents = (parsed.documents && typeof parsed.documents === 'object' && !Array.isArray(parsed.documents)) ? parsed.documents : {};
+      // Pre-v11 data.json has no routes key: default to {}.
+      db.routes = (parsed.routes && typeof parsed.routes === 'object' && !Array.isArray(parsed.routes)) ? parsed.routes : {};
     }
   } catch (e) {
     if (e.code !== 'ENOENT') {
       console.error('Warning: could not read data file, starting empty:', e.message);
     }
-    db = { devices: {}, sheets: {}, staff: {} };
+    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {} };
   }
 }
 
@@ -422,6 +455,102 @@ function sortStaff(list) {
     if (byName !== 0) return byName;
     return String(a.surname || '').localeCompare(String(b.surname || ''), 'ar');
   });
+}
+
+
+// ---------- worker profiles + company documents (v10) ----------
+// phoneCode is the worker's stable identity (chosen on their phone);
+// it keys the profile and addresses documents to that worker.
+function cleanPhoneCode(v) {
+  if (typeof v !== 'string' && typeof v !== 'number') return '';
+  return String(v)
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_PHONE_CODE_CHARS)
+    .trim();
+}
+const PROFILE_ROLES = ['collector', 'driver'];
+// Accept the Arabic role words too, store the canonical English key.
+function normalizeProfileRole(v) {
+  if (typeof v !== 'string') return '';
+  const r = v.trim().toLowerCase();
+  if (r === 'collector' || r === 'قابض') return 'collector';
+  if (r === 'driver' || r === 'سائق') return 'driver';
+  return '';
+}
+function profileView(record) {
+  const r = record || {};
+  return {
+    phoneCode: cleanPhoneCode(r.phoneCode),
+    firstName: cleanShortText(r.firstName, MAX_NAME_CHARS) || '',
+    surname: cleanShortText(r.surname, MAX_NAME_CHARS) || '',
+    phone: cleanShortText(r.phone, MAX_PHONE_CHARS) || '',
+    role: normalizeProfileRole(r.role),
+    line: isValidLine(r.line) ? String(r.line).trim() : '',
+    busNumber: cleanShortText(r.busNumber, MAX_BUS_NUMBER_CHARS) || '',
+    photo: typeof r.photo === 'string' ? r.photo : '',
+    updatedAt: r.updatedAt || null,
+    lastSeen: r.lastSeen || null,
+  };
+}
+const DOCUMENT_TARGET_TYPES = ['worker', 'line', 'bus', 'all'];
+const DOCUMENT_KINDS = ['summons', 'document', 'notice'];
+function deliveryView(d) {
+  const r = d || {};
+  return {
+    phoneCode: cleanPhoneCode(r.phoneCode),
+    firstName: cleanShortText(r.firstName, MAX_NAME_CHARS) || '',
+    surname: cleanShortText(r.surname, MAX_NAME_CHARS) || '',
+    status: ['sent', 'delivered', 'read', 'acknowledged'].includes(r.status)
+      ? r.status : 'sent',
+    deliveredAt: r.deliveredAt || null,
+    readAt: r.readAt || null,
+    ackAt: r.ackAt || null,
+  };
+}
+function documentView(record) {
+  const r = record || {};
+  return {
+    id: r.id,
+    targetType: DOCUMENT_TARGET_TYPES.includes(r.targetType) ? r.targetType : 'all',
+    targetPhoneCode: cleanPhoneCode(r.targetPhoneCode),
+    line: isValidLine(r.line) ? String(r.line).trim() : '',
+    busNumber: cleanShortText(r.busNumber, MAX_BUS_NUMBER_CHARS) || '',
+    kind: DOCUMENT_KINDS.includes(r.kind) ? r.kind : 'document',
+    title: typeof r.title === 'string' ? r.title : '',
+    body: typeof r.body === 'string' ? r.body : '',
+    sender: typeof r.sender === 'string' ? r.sender : '',
+    createdAt: r.createdAt || null,
+    deliveries: Array.isArray(r.deliveries) ? r.deliveries.map(deliveryView) : [],
+  };
+}
+// Newest first; _seq breaks ties between documents created in the
+// same millisecond (it is internal and never exposed by documentView).
+function sortedDocuments() {
+  return Object.values(db.documents).sort((a, b) => {
+    const byTime = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+    if (byTime !== 0) return byTime;
+    return (b._seq || 0) - (a._seq || 0);
+  });
+}
+// Heartbeat -> profile freshness: when the heartbeat carries a
+// phoneCode (or collector/driver phone code) matching a profile,
+// refresh its lastSeen and, when sent and valid, its line/busNumber.
+// Profiles are never created or renamed from a heartbeat.
+function touchProfilesFromHeartbeat(body, device) {
+  const codes = [body.phoneCode, body.workerPhoneCode,
+    body.collectorPhoneCode, body.driverPhoneCode]
+    .map(cleanPhoneCode).filter(Boolean);
+  for (const code of [...new Set(codes)]) {
+    const profile = db.profiles[code];
+    if (!profile) continue;
+    profile.lastSeen = device.lastSeen;
+    if (isValidLine(body.line)) profile.line = String(body.line).trim();
+    const busNumber = firstCleanText(
+      [body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS);
+    if (busNumber) profile.busNumber = busNumber;
+  }
 }
 
 function sortedDevices() {
@@ -1060,8 +1189,274 @@ const server = http.createServer(async (req, res) => {
           lastSeen: nowIso(),
         };
         db.devices[device.deviceCode] = device;
+        // v10: a matching worker profile follows the heartbeat.
+        touchProfilesFromHeartbeat(body, device);
         await saveDb();
         return sendJson(res, 200, { ok: true });
+      }
+
+
+      // POST /api/profile  (v10, upsert by phoneCode)
+      // A field absent or sent empty keeps its stored value — photo
+      // included — so an old/partial payload never erases a profile.
+      if (method === 'POST' && pathname === '/api/profile') {
+        const body = await readBody(req);
+        const phoneCode = cleanPhoneCode(body.phoneCode);
+        if (!phoneCode) {
+          return sendJson(res, 400, { error: 'phoneCode required' });
+        }
+        const existing = profileView(db.profiles[phoneCode] || { phoneCode });
+        let role = existing.role;
+        if (body.role != null && String(body.role).trim() !== '') {
+          role = normalizeProfileRole(body.role);
+          if (!role) {
+            return sendJson(res, 400, { error: 'role must be collector or driver' });
+          }
+        }
+        let line = existing.line;
+        if (body.line != null && String(body.line).trim() !== '') {
+          if (!isValidLine(body.line)) {
+            return sendJson(res, 400, { error: 'line must be one of ' + [...LINE_REFS].join(', ') });
+          }
+          line = String(body.line).trim();
+        }
+        let photo = existing.photo;
+        if (body.photo != null && String(body.photo).trim() !== '') {
+          if (typeof body.photo !== 'string') {
+            return sendJson(res, 400, { error: 'photo must be a base64 string' });
+          }
+          if (body.photo.length > MAX_PROFILE_PHOTO_CHARS) {
+            return sendJson(res, 413, { error: 'photo too large' });
+          }
+          photo = body.photo.trim();
+        }
+        const now = nowIso();
+        const profile = {
+          phoneCode,
+          firstName: cleanShortText(body.firstName, MAX_NAME_CHARS) || existing.firstName,
+          surname: cleanShortText(body.surname, MAX_NAME_CHARS) || existing.surname,
+          phone: cleanShortText(body.phone, MAX_PHONE_CHARS) || existing.phone,
+          role,
+          line,
+          busNumber: cleanShortText(body.busNumber, MAX_BUS_NUMBER_CHARS) || existing.busNumber,
+          photo,
+          updatedAt: now,
+          lastSeen: now,
+        };
+        db.profiles[phoneCode] = profile;
+        await saveDb();
+        return sendJson(res, 200, { ok: true, profile: profileView(profile) });
+      }
+
+      // GET /api/profiles?q=...  (v10; no q = all profiles)
+      // Arabic-normalized search like /api/search (name tokens in any
+      // order, ة/ه and ي/ى folded, phone digits), plus phoneCode /
+      // line / busNumber / role matching.
+      if (method === 'GET' && pathname === '/api/profiles') {
+        const q = (url.searchParams.get('q') || '').trim();
+        const queryNorm = normalizeArabicName(q);
+        let profiles = Object.values(db.profiles).map(profileView)
+          .filter((pr) => pr.phoneCode);
+        if (queryNorm) {
+          const tokens = queryNorm.split(' ').filter(Boolean);
+          profiles = profiles.filter((pr) => {
+            if (matchesNameQuery(queryNorm,
+              (pr.firstName + ' ' + pr.surname).trim(), pr.phone)) return true;
+            const hay = normalizeArabicName(
+              [pr.phoneCode, pr.line, pr.busNumber, pr.role, pr.phone].join(' '));
+            return tokens.every((t) => hay.indexOf(t) !== -1);
+          });
+        }
+        profiles.sort((a, b) => {
+          const bySurname = a.surname.localeCompare(b.surname, 'ar');
+          if (bySurname !== 0) return bySurname;
+          return a.firstName.localeCompare(b.firstName, 'ar');
+        });
+        return sendJson(res, 200, { profiles });
+      }
+
+      // POST /api/documents  (v10, create + resolve recipients)
+      if (method === 'POST' && pathname === '/api/documents') {
+        const body = await readBody(req);
+        const targetType = typeof body.targetType === 'string'
+          ? body.targetType.trim().toLowerCase() : '';
+        if (!DOCUMENT_TARGET_TYPES.includes(targetType)) {
+          return sendJson(res, 400, { error: 'targetType must be worker, line, bus or all' });
+        }
+        const kind = body.kind == null || String(body.kind).trim() === ''
+          ? 'document' : ({'استدعاء':'summons','وثيقة':'document','إشعار':'notice','اشعار':'notice'}[String(body.kind).trim()] || String(body.kind).trim().toLowerCase());
+        if (!DOCUMENT_KINDS.includes(kind)) {
+          return sendJson(res, 400, { error: 'kind must be summons, document or notice' });
+        }
+        const targetPhoneCode = cleanPhoneCode(body.targetPhoneCode);
+        const line = isValidLine(body.line) ? String(body.line).trim() : '';
+        const busNumber = cleanShortText(body.busNumber, MAX_BUS_NUMBER_CHARS) || '';
+        if (targetType === 'worker' && !targetPhoneCode) {
+          return sendJson(res, 400, { error: 'targetPhoneCode required for worker target' });
+        }
+        if ((targetType === 'line' || targetType === 'bus') && !line) {
+          return sendJson(res, 400, { error: 'valid line required for line/bus target' });
+        }
+        if (targetType === 'bus' && !busNumber) {
+          return sendJson(res, 400, { error: 'busNumber required for bus target' });
+        }
+        const allProfiles = Object.values(db.profiles).map(profileView)
+          .filter((pr) => pr.phoneCode);
+        let recipients;
+        if (targetType === 'worker') {
+          // That phoneCode even if no profile exists yet (names blank).
+          const known = allProfiles.find((pr) => pr.phoneCode === targetPhoneCode);
+          recipients = [known || { phoneCode: targetPhoneCode, firstName: '', surname: '' }];
+        } else if (targetType === 'line') {
+          recipients = allProfiles.filter((pr) => pr.line === line);
+        } else if (targetType === 'bus') {
+          recipients = allProfiles.filter(
+            (pr) => pr.line === line && pr.busNumber === busNumber);
+        } else {
+          recipients = allProfiles;
+        }
+        const seen = new Set();
+        const deliveries = [];
+        for (const pr of recipients) {
+          if (seen.has(pr.phoneCode)) continue;
+          seen.add(pr.phoneCode);
+          deliveries.push({
+            phoneCode: pr.phoneCode,
+            firstName: pr.firstName || '',
+            surname: pr.surname || '',
+            status: 'sent',
+            deliveredAt: null,
+            readAt: null,
+            ackAt: null,
+          });
+        }
+        const seq = Object.values(db.documents)
+          .reduce((max, d) => Math.max(max, d._seq || 0), 0) + 1;
+        const document = {
+          id: generateId(),
+          targetType,
+          targetPhoneCode,
+          line,
+          busNumber,
+          kind,
+          title: normalizeSheetText(body.title, MAX_DOC_TITLE_CHARS, false),
+          body: normalizeSheetText(body.body, MAX_DOC_BODY_CHARS, true),
+          sender: normalizeSheetText(body.sender, MAX_DOC_SENDER_CHARS, false),
+          createdAt: nowIso(),
+          deliveries,
+          _seq: seq,
+        };
+        db.documents[document.id] = document;
+        await saveDb();
+        return sendJson(res, 200, { ok: true, document: documentView(document) });
+      }
+
+      // GET /api/documents  (v10, newest first, with deliveries)
+      if (method === 'GET' && pathname === '/api/documents') {
+        return sendJson(res, 200,
+          { documents: sortedDocuments().map(documentView) });
+      }
+
+      // GET /api/inbox?phoneCode=X  (v10)
+      // That worker's documents, newest first, each with myStatus /
+      // myDelivery; fetching the inbox marks sent deliveries delivered.
+      if (method === 'GET' && pathname === '/api/inbox') {
+        const phoneCode = cleanPhoneCode(url.searchParams.get('phoneCode'));
+        if (!phoneCode) {
+          return sendJson(res, 400, { error: 'phoneCode required' });
+        }
+        const now = nowIso();
+        let changed = false;
+        const documents = [];
+        for (const record of sortedDocuments()) {
+          const deliveries = Array.isArray(record.deliveries)
+            ? record.deliveries : [];
+          const mine = deliveries.find(
+            (d) => cleanPhoneCode(d.phoneCode) === phoneCode);
+          if (!mine) continue;
+          if (mine.status === 'sent' || !mine.status) {
+            mine.status = 'delivered';
+            if (!mine.deliveredAt) mine.deliveredAt = now;
+            changed = true;
+          }
+          const view = documentView(record);
+          const myDelivery = deliveryView(mine);
+          documents.push({ ...view, myStatus: myDelivery.status, myDelivery });
+        }
+        if (changed) await saveDb();
+        return sendJson(res, 200, { documents });
+      }
+
+      // POST /api/documents/ack  (v10) {id, phoneCode, action}
+      // action "read" stamps readAt/status read; "acknowledge" stamps
+      // ackAt (and readAt if unset)/status acknowledged. Idempotent:
+      // the first timestamp of each kind is kept.
+      if (method === 'POST' && pathname === '/api/documents/ack') {
+        const body = await readBody(req);
+        const id = body.id != null ? String(body.id).trim()
+          : (body.documentId != null ? String(body.documentId).trim() : '');
+        const phoneCode = cleanPhoneCode(body.phoneCode);
+        const action = typeof body.action === 'string'
+          ? body.action.trim().toLowerCase() : '';
+        if (!id) return sendJson(res, 400, { error: 'id required' });
+        if (!phoneCode) {
+          return sendJson(res, 400, { error: 'phoneCode required' });
+        }
+        if (action !== 'read' && action !== 'acknowledge' && action !== 'ack') {
+          return sendJson(res, 400, { error: 'action must be read or acknowledge' });
+        }
+        const record = db.documents[id];
+        if (!record) return sendJson(res, 404, { error: 'not found' });
+        const deliveries = Array.isArray(record.deliveries)
+          ? record.deliveries : [];
+        const mine = deliveries.find(
+          (d) => cleanPhoneCode(d.phoneCode) === phoneCode);
+        if (!mine) return sendJson(res, 404, { error: 'recipient not found' });
+        const now = nowIso();
+        if (!mine.deliveredAt) mine.deliveredAt = now;
+        if (action === 'read') {
+          if (!mine.readAt) mine.readAt = now;
+          if (mine.status !== 'acknowledged') mine.status = 'read';
+        } else {
+          if (!mine.readAt) mine.readAt = now;
+          if (!mine.ackAt) mine.ackAt = now;
+          mine.status = 'acknowledged';
+        }
+        await saveDb();
+        return sendJson(res, 200, { ok: true, document: documentView(record) });
+      }
+
+      // v11: owner-assigned route polylines per line/direction.
+      // GET /api/routes -> {routes:{'101':{fwd:[[lat,lon],...],rev:[...],updatedAt}}}
+      if (method === 'GET' && pathname === '/api/routes') {
+        return sendJson(res, 200, { routes: db.routes || {} });
+      }
+      // POST /api/routes {line, direction:'fwd'|'rev', points:[[lat,lon],...]}
+      // Empty/short points clears that direction back to the official route.
+      if (method === 'POST' && pathname === '/api/routes') {
+        const body = await readBody(req);
+        const line = cleanShortText(body.line, 10);
+        const direction = body.direction === 'rev' ? 'rev' : 'fwd';
+        if (!line || !LINE_REFS.has(line)) {
+          return sendJson(res, 400, { error: 'unknown line' });
+        }
+        const pts = [];
+        if (Array.isArray(body.points)) {
+          for (const pt of body.points.slice(0, 2000)) {
+            if (!Array.isArray(pt) || pt.length < 2) continue;
+            const lat = Number(pt[0]), lon = Number(pt[1]);
+            if (!isFinite(lat) || !isFinite(lon)) continue;
+            if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+            pts.push([Math.round(lat * 1e6) / 1e6, Math.round(lon * 1e6) / 1e6]);
+          }
+        }
+        if (!db.routes) db.routes = {};
+        if (!db.routes[line]) db.routes[line] = {};
+        if (pts.length >= 2) db.routes[line][direction] = pts;
+        else delete db.routes[line][direction];
+        db.routes[line].updatedAt = nowIso();
+        await saveDb();
+        return sendJson(res, 200, { ok: true, routes: db.routes });
       }
 
       // GET /api/lines
@@ -1487,7 +1882,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
