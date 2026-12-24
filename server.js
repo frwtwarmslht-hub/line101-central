@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v10.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v13.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -116,6 +116,39 @@
  * matches a profile refreshes that profile's lastSeen and, when sent,
  * its line/busNumber. Old data.json files without profiles/documents
  * load with empty collections.
+ * New in v12.1 (papers-not-arriving fix): recipients are no longer
+ * frozen at send time. A line/bus/all document also reaches a worker
+ * whose profile registers AFTER it was sent (profile upsert and inbox
+ * fetch backfill the delivery), and a worker-target document follows
+ * the worker when their phoneCode changes (app uninstalled/reinstalled)
+ * if the re-registered profile matches by phone number + name (or exact
+ * name+surname+role when no phone). Bus matching accepts 044 == 19044
+ * (suffix, >=3 digits, within the same line). A heartbeat carrying
+ * phoneCode/deviceCode + worker name fields upserts the profile, so a
+ * wiped server (Render ephemeral disk) re-learns workers from ordinary
+ * heartbeats/sheets. POST /api/documents returns recipientCount and a
+ * warning when it is 0; GET /api/inbox returns profileRegistered and
+ * serverVersion so the subsidiary can show an honest Arabic status.
+ * New in v13 (communication, additive only): central-initiated message
+ * threads and push-to-talk voice calls. POST /api/threads and
+ * POST /api/calls require actorRole:"central" (a subsidiary payload
+ * carrying actorRole:"worker" and/or its phoneCode is rejected 403);
+ * a worker can only REPLY inside an existing thread they participate
+ * in (POST /api/threads/:id/messages with their phoneCode) and can
+ * only answer/reject/leave a call the central started. Honest limit:
+ * both apps share the one x-central-code secret, so this role split
+ * is enforced by endpoint design + the worker app having no create
+ * UI — a modified app holding the secret could forge actorRole.
+ * Messages: text (<=2000 chars) or a voice note (AAC/M4A base64,
+ * <=900k chars ~60s at 32kbps). Calls: ringing -> active on first
+ * answer, half-duplex voice chunks (<=600k base64 chars, sequence
+ * numbers, audio purged after 15 min / 5 min after the call ends),
+ * ringing expires after 90s, active calls after 30 min. Recipients
+ * resolve exactly like documents (worker/line/bus/all, 044==19044
+ * within the line) with the same late-binding backfill and
+ * recipientCount/warning. GET /api/comms/inbox?phoneCode= is the
+ * worker poll (threads + ringing/active calls). This is near-live
+ * push-to-talk through polling, NOT a phone call / WebRTC.
  */
 const http = require('http');
 const fs = require('fs');
@@ -129,7 +162,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '12.0.0';
+const VERSION = '13.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -146,6 +179,17 @@ const MAX_PROFILE_PHOTO_CHARS = 1500 * 1024; // base64 jpeg, within MAX_BODY
 const MAX_DOC_TITLE_CHARS = 200;
 const MAX_DOC_BODY_CHARS = 10000;
 const MAX_DOC_SENDER_CHARS = 80;
+// v13 communication limits.
+const MAX_MSG_TEXT_CHARS = 2000;
+const MAX_VOICE_B64_CHARS = 900 * 1024; // voice note in a thread
+const MAX_CHUNK_B64_CHARS = 600 * 1024; // one push-to-talk chunk
+const MAX_THREAD_MESSAGES = 500;
+const MAX_THREADS_KEPT = 200;
+const MAX_CALLS_KEPT = 100;
+const MAX_CALL_CHUNKS = 400;
+const CALL_RING_MS = 90 * 1000;
+const CALL_MAX_MS = 30 * 60 * 1000;
+const CHUNK_AUDIO_TTL_MS = 15 * 60 * 1000;
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
@@ -164,7 +208,7 @@ const LINE_REFS = new Set(LINES.map((l) => l.ref));
 const STAFF_ROLES = ['سائق', 'قابض'];
 
 // ---------- storage ----------
-let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {} };
+let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {} };
 
 function loadDb() {
   try {
@@ -180,12 +224,15 @@ function loadDb() {
       db.documents = (parsed.documents && typeof parsed.documents === 'object' && !Array.isArray(parsed.documents)) ? parsed.documents : {};
       // Pre-v11 data.json has no routes key: default to {}.
       db.routes = (parsed.routes && typeof parsed.routes === 'object' && !Array.isArray(parsed.routes)) ? parsed.routes : {};
+      // Pre-v13 data.json has no threads/calls keys: default to {}.
+      db.threads = (parsed.threads && typeof parsed.threads === 'object' && !Array.isArray(parsed.threads)) ? parsed.threads : {};
+      db.calls = (parsed.calls && typeof parsed.calls === 'object' && !Array.isArray(parsed.calls)) ? parsed.calls : {};
     }
   } catch (e) {
     if (e.code !== 'ENOENT') {
       console.error('Warning: could not read data file, starting empty:', e.message);
     }
-    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {} };
+    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {} };
   }
 }
 
@@ -413,8 +460,12 @@ function normalizeLine(v) {
   const ref = (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : '';
   return LINE_REFS.has(ref) ? ref : '101';
 }
+function normalizeLineRef(v) {
+  return (typeof v === 'string' || typeof v === 'number')
+    ? String(v).trim().toUpperCase() : '';
+}
 function isValidLine(v) {
-  return (typeof v === 'string' || typeof v === 'number') && LINE_REFS.has(String(v).trim());
+  return LINE_REFS.has(normalizeLineRef(v));
 }
 function deviceLine(device) { return normalizeLine(device && device.line); }
 function sheetLine(record) {
@@ -487,7 +538,7 @@ function profileView(record) {
     surname: cleanShortText(r.surname, MAX_NAME_CHARS) || '',
     phone: cleanShortText(r.phone, MAX_PHONE_CHARS) || '',
     role: normalizeProfileRole(r.role),
-    line: isValidLine(r.line) ? String(r.line).trim() : '',
+    line: isValidLine(r.line) ? normalizeLineRef(r.line) : '',
     busNumber: cleanShortText(r.busNumber, MAX_BUS_NUMBER_CHARS) || '',
     photo: typeof r.photo === 'string' ? r.photo : '',
     updatedAt: r.updatedAt || null,
@@ -515,7 +566,7 @@ function documentView(record) {
     id: r.id,
     targetType: DOCUMENT_TARGET_TYPES.includes(r.targetType) ? r.targetType : 'all',
     targetPhoneCode: cleanPhoneCode(r.targetPhoneCode),
-    line: isValidLine(r.line) ? String(r.line).trim() : '',
+    line: isValidLine(r.line) ? normalizeLineRef(r.line) : '',
     busNumber: cleanShortText(r.busNumber, MAX_BUS_NUMBER_CHARS) || '',
     kind: DOCUMENT_KINDS.includes(r.kind) ? r.kind : 'document',
     title: typeof r.title === 'string' ? r.title : '',
@@ -534,19 +585,551 @@ function sortedDocuments() {
     return (b._seq || 0) - (a._seq || 0);
   });
 }
-// Heartbeat -> profile freshness: when the heartbeat carries a
-// phoneCode (or collector/driver phone code) matching a profile,
-// refresh its lastSeen and, when sent and valid, its line/busNumber.
-// Profiles are never created or renamed from a heartbeat.
+// Bus numbers: exact after stripping spaces/leading zeros, or one is
+// the other's suffix with >=3 digits (044 == 19044, the same bus as
+// written short on paper vs full in the registry). Callers always
+// also require the same line, so a suffix cannot cross lines.
+function normalizeBusNumber(v) {
+  const t = String(v == null ? '' : v).replace(/[\s-]/g, '').toUpperCase();
+  return t.replace(/^0+(?=\d)/, '');
+}
+function busNumbersMatch(a, b) {
+  const x = normalizeBusNumber(a);
+  const y = normalizeBusNumber(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  // Suffix on the raw digits, leading zero kept: 044 is the last
+  // three digits of 19044 (stripping zeros first would leave "44").
+  const raw = (v) => String(v == null ? '' : v).replace(/[\s-]/g, '');
+  const rx = raw(a);
+  const ry = raw(b);
+  const short = rx.length <= ry.length ? rx : ry;
+  const long = rx.length <= ry.length ? ry : rx;
+  return short.length >= 3 && /^\d+$/.test(short) && long.endsWith(short);
+}
+function profileMatchesDocument(profile, doc) {
+  const pr = profileView(profile);
+  if (!pr.phoneCode) return false;
+  const type = DOCUMENT_TARGET_TYPES.includes(doc.targetType)
+    ? doc.targetType : 'all';
+  if (type === 'worker') {
+    return cleanPhoneCode(doc.targetPhoneCode) === pr.phoneCode;
+  }
+  if (type === 'all') return true;
+  const line = isValidLine(doc.line) ? normalizeLineRef(doc.line) : '';
+  if (!line || pr.line !== line) return false;
+  if (type === 'line') return true;
+  return busNumbersMatch(pr.busNumber, doc.busNumber);
+}
+// Add a delivery row for this profile to every stored document it
+// matches but has no row for yet (sent before the profile existed, or
+// before it moved to this line/bus). Returns rows added. This is what
+// rescues papers sent while the worker was unregistered/stale.
+function backfillDeliveriesForProfile(profile) {
+  const pr = profileView(profile);
+  if (!pr.phoneCode) return 0;
+  let added = 0;
+  for (const doc of Object.values(db.documents)) {
+    if (!Array.isArray(doc.deliveries)) doc.deliveries = [];
+    if (doc.deliveries.some(
+      (d) => cleanPhoneCode(d.phoneCode) === pr.phoneCode)) continue;
+    if (!profileMatchesDocument(pr, doc)) continue;
+    doc.deliveries.push({
+      phoneCode: pr.phoneCode,
+      firstName: pr.firstName || '',
+      surname: pr.surname || '',
+      status: 'sent',
+      deliveredAt: null,
+      readAt: null,
+      ackAt: null,
+    });
+    added++;
+  }
+  return added;
+}
+function phoneDigits(v) {
+  let d = String(v == null ? '' : v).replace(/\D/g, '');
+  if (d.startsWith('00213')) d = d.slice(5);
+  else if (d.startsWith('213') && d.length > 9) d = d.slice(3);
+  return d.replace(/^0+/, '');
+}
+// Same worker, new phoneCode (uninstall/reinstall regenerated it):
+// match another stored profile by phone digits + a name part, or by
+// exact first+surname+role when no phone is known on either side.
+function sameWorkerProfile(a, b) {
+  const x = profileView(a);
+  const y = profileView(b);
+  if (!x.phoneCode || !y.phoneCode || x.phoneCode === y.phoneCode) return false;
+  const nameEq = (u, v) => u && v
+    && normalizeArabicName(u) === normalizeArabicName(v);
+  const px = phoneDigits(x.phone);
+  const py = phoneDigits(y.phone);
+  if (px && py) {
+    return px === py && (nameEq(x.surname, y.surname)
+      || nameEq(x.firstName, y.firstName));
+  }
+  // No phone on either side: exact name+role AND same line or bus,
+  // so a namesake on another line never inherits the papers.
+  return nameEq(x.firstName, y.firstName) && nameEq(x.surname, y.surname)
+    && x.role && x.role === y.role
+    && ((x.line && x.line === y.line)
+      || busNumbersMatch(x.busNumber, y.busNumber));
+}
+// Move every delivery (and worker target) from stale codes of the
+// same worker onto the current code, then drop the stale profiles so
+// central never shows duplicate cards for one worker again.
+function migrateStaleProfiles(current) {
+  const cur = profileView(current);
+  let migrated = 0;
+  const staleCodes = [];
+  for (const code of Object.keys(db.profiles)) {
+    if (code === cur.phoneCode) continue;
+    if (!sameWorkerProfile(db.profiles[code], cur)) continue;
+    staleCodes.push(code);
+    for (const doc of Object.values(db.documents)) {
+      if (!Array.isArray(doc.deliveries)) doc.deliveries = [];
+      const stale = doc.deliveries.filter(
+        (d) => cleanPhoneCode(d.phoneCode) === code);
+      const already = doc.deliveries.some(
+        (d) => cleanPhoneCode(d.phoneCode) === cur.phoneCode);
+      for (const d of stale) {
+        if (already) {
+          doc.deliveries.splice(doc.deliveries.indexOf(d), 1);
+        } else {
+          d.phoneCode = cur.phoneCode;
+          if (!d.firstName) d.firstName = cur.firstName;
+          if (!d.surname) d.surname = cur.surname;
+          migrated++;
+        }
+      }
+      if (cleanPhoneCode(doc.targetPhoneCode) === code) {
+        doc.targetPhoneCode = cur.phoneCode;
+      }
+    }
+    delete db.profiles[code];
+  }
+  // Orphan rows: a worker-target paper sent to a code whose profile
+  // is already gone still carries the worker's name in its delivery;
+  // if that name is this worker, the paper follows the new code.
+  const nameEq = (u, v) => u && v
+    && normalizeArabicName(u) === normalizeArabicName(v);
+  for (const doc of Object.values(db.documents)) {
+    if (!Array.isArray(doc.deliveries)) continue;
+    for (const d of doc.deliveries) {
+      const code = cleanPhoneCode(d.phoneCode);
+      if (!code || code === cur.phoneCode || db.profiles[code]) continue;
+      if (nameEq(d.firstName, cur.firstName)
+          && nameEq(d.surname, cur.surname)) {
+        d.phoneCode = cur.phoneCode;
+        if (cleanPhoneCode(doc.targetPhoneCode) === code) {
+          doc.targetPhoneCode = cur.phoneCode;
+        }
+        migrated++;
+      }
+    }
+  }
+  migrated += migrateCommsForProfile(cur, staleCodes);
+  return migrated;
+}
+
+// ---------- communication: threads + push-to-talk calls (v13) ----------
+// Only the central app starts a thread/call. The worker app identifies
+// itself with actorRole:"worker" + its phoneCode and is rejected here;
+// the central app sends actorRole:"central" and no phoneCode. (Shared
+// secret caveat: see the v13 header note.)
+function isCentralActor(body) {
+  if (!body || typeof body !== 'object') return false;
+  const role = typeof body.actorRole === 'string'
+    ? body.actorRole.trim().toLowerCase() : '';
+  if (role !== 'central') return false;
+  // A payload that also claims a worker identity is not the central.
+  if (cleanPhoneCode(body.phoneCode)) return false;
+  return true;
+}
+// Same target shape/validation as documents. Returns {error} or the
+// normalized {targetType,targetPhoneCode,line,busNumber,recipients}.
+function resolveTarget(body) {
+  const targetType = typeof body.targetType === 'string'
+    ? body.targetType.trim().toLowerCase() : '';
+  if (!DOCUMENT_TARGET_TYPES.includes(targetType)) {
+    return { error: 'targetType must be worker, line, bus or all' };
+  }
+  const targetPhoneCode = cleanPhoneCode(body.targetPhoneCode);
+  const line = isValidLine(body.line) ? normalizeLineRef(body.line) : '';
+  const busNumber = cleanShortText(body.busNumber, MAX_BUS_NUMBER_CHARS) || '';
+  if (targetType === 'worker' && !targetPhoneCode) {
+    return { error: 'targetPhoneCode required for worker target' };
+  }
+  if ((targetType === 'line' || targetType === 'bus') && !line) {
+    return { error: 'valid line required for line/bus target' };
+  }
+  if (targetType === 'bus' && !busNumber) {
+    return { error: 'busNumber required for bus target' };
+  }
+  const target = { targetType, targetPhoneCode, line, busNumber };
+  const allProfiles = Object.values(db.profiles).map(profileView)
+    .filter((pr) => pr.phoneCode);
+  let recipients;
+  if (targetType === 'worker') {
+    const known = allProfiles.find((pr) => pr.phoneCode === targetPhoneCode);
+    recipients = [known || { phoneCode: targetPhoneCode, firstName: '', surname: '', line: '', busNumber: '', role: '' }];
+  } else {
+    recipients = allProfiles.filter((pr) => profileMatchesDocument(pr, target));
+  }
+  const seen = new Set();
+  target.recipients = recipients.filter((pr) => {
+    if (seen.has(pr.phoneCode)) return false;
+    seen.add(pr.phoneCode);
+    return true;
+  });
+  return target;
+}
+function targetLabel(t) {
+  if (t.targetType === 'worker') return 'worker';
+  if (t.targetType === 'line') return 'line ' + t.line;
+  if (t.targetType === 'bus') return 'bus ' + t.busNumber + ' line ' + t.line;
+  return 'all workers';
+}
+function participantOf(pr) {
+  return {
+    phoneCode: pr.phoneCode,
+    firstName: pr.firstName || '',
+    surname: pr.surname || '',
+    line: pr.line || '',
+    busNumber: pr.busNumber || '',
+    role: pr.role || '',
+  };
+}
+function cleanAudio(v, maxChars) {
+  if (typeof v !== 'string') return '';
+  const t = v.trim();
+  if (!t || t.length > maxChars) return '';
+  // base64 alphabet only (data: URLs are stripped by the apps).
+  return /^[A-Za-z0-9+/=\s]+$/.test(t) ? t.replace(/\s+/g, '') : '';
+}
+function cleanDurationMs(v) {
+  const n = Number(v);
+  if (!isFinite(n) || n < 0) return 0;
+  return Math.min(Math.round(n), 5 * 60 * 1000);
+}
+// One thread message from a payload: text XOR voice note.
+function messageFromBody(body, senderRole, senderPhoneCode, senderName) {
+  const text = normalizeSheetText(body.text, MAX_MSG_TEXT_CHARS, true);
+  const audio = cleanAudio(body.audioBase64, MAX_VOICE_B64_CHARS);
+  if (!text && !audio) return null;
+  return {
+    id: generateId(),
+    senderRole, // 'central' | 'worker'
+    senderPhoneCode: senderPhoneCode || '',
+    senderName: senderName || '',
+    kind: audio ? 'voice' : 'text',
+    text: audio ? '' : text,
+    audioBase64: audio,
+    mime: audio ? 'audio/mp4' : '',
+    durationMs: audio ? cleanDurationMs(body.durationMs) : 0,
+    createdAt: nowIso(),
+    deliveredTo: [],
+    readBy: [],
+  };
+}
+function messageView(m, includeAudio) {
+  const r = m || {};
+  return {
+    id: r.id,
+    senderRole: r.senderRole === 'worker' ? 'worker' : 'central',
+    senderPhoneCode: cleanPhoneCode(r.senderPhoneCode),
+    senderName: typeof r.senderName === 'string' ? r.senderName : '',
+    kind: r.kind === 'voice' ? 'voice' : 'text',
+    text: typeof r.text === 'string' ? r.text : '',
+    audioBase64: includeAudio && typeof r.audioBase64 === 'string'
+      ? r.audioBase64 : '',
+    mime: typeof r.mime === 'string' ? r.mime : '',
+    durationMs: cleanDurationMs(r.durationMs),
+    createdAt: r.createdAt || null,
+    readBy: Array.isArray(r.readBy) ? r.readBy : [],
+  };
+}
+function threadParticipants(thread) {
+  return Array.isArray(thread.participants) ? thread.participants : [];
+}
+function threadView(thread, opts) {
+  const o = opts || {};
+  const messages = Array.isArray(thread.messages) ? thread.messages : [];
+  const last = messages.length ? messages[messages.length - 1] : null;
+  let unread = 0;
+  for (const m of messages) {
+    if (o.forPhoneCode) {
+      if (m.senderRole === 'central'
+          && !(m.readBy || []).includes(o.forPhoneCode)) unread++;
+    } else if (m.senderRole === 'worker'
+        && !(m.readBy || []).includes('central')) unread++;
+  }
+  const view = {
+    id: thread.id,
+    targetType: thread.targetType,
+    targetPhoneCode: cleanPhoneCode(thread.targetPhoneCode),
+    line: thread.line || '',
+    busNumber: thread.busNumber || '',
+    title: typeof thread.title === 'string' ? thread.title : '',
+    sender: typeof thread.sender === 'string' ? thread.sender : '',
+    createdAt: thread.createdAt || null,
+    updatedAt: thread.updatedAt || thread.createdAt || null,
+    participants: threadParticipants(thread).map(participantOf),
+    recipientCount: threadParticipants(thread).length,
+    messageCount: messages.length,
+    unreadCount: unread,
+    lastMessage: last ? messageView(last, false) : null,
+  };
+  if (o.withMessages) {
+    view.messages = messages.map((m) => messageView(m, true));
+  }
+  return view;
+}
+function sortedThreads() {
+  return Object.values(db.threads).sort((a, b) => {
+    const byTime = String(b.updatedAt || b.createdAt || '')
+      .localeCompare(String(a.updatedAt || a.createdAt || ''));
+    if (byTime !== 0) return byTime;
+    return (b._seq || 0) - (a._seq || 0);
+  });
+}
+const CALL_STATUSES = ['ringing', 'active', 'ended', 'rejected', 'missed'];
+function callParticipants(call) {
+  return Array.isArray(call.participants) ? call.participants : [];
+}
+function callView(call, opts) {
+  const o = opts || {};
+  const view = {
+    id: call.id,
+    targetType: call.targetType,
+    targetPhoneCode: cleanPhoneCode(call.targetPhoneCode),
+    line: call.line || '',
+    busNumber: call.busNumber || '',
+    sender: typeof call.sender === 'string' ? call.sender : '',
+    status: CALL_STATUSES.includes(call.status) ? call.status : 'ended',
+    createdAt: call.createdAt || null,
+    answeredAt: call.answeredAt || null,
+    endedAt: call.endedAt || null,
+    endReason: typeof call.endReason === 'string' ? call.endReason : '',
+    participants: callParticipants(call).map((pt) => ({
+      ...participantOf(pt),
+      state: ['ringing', 'answered', 'rejected', 'left'].includes(pt.state)
+        ? pt.state : 'ringing',
+      answeredAt: pt.answeredAt || null,
+    })),
+    recipientCount: callParticipants(call).length,
+    nextSeq: call.nextSeq || 1,
+  };
+  if (o.chunksAfter != null) {
+    view.chunks = (Array.isArray(call.chunks) ? call.chunks : [])
+      .filter((c) => c.seq > o.chunksAfter && c.from !== o.excludeFrom)
+      .map((c) => ({
+        seq: c.seq,
+        from: c.from,
+        fromName: c.fromName || '',
+        audioBase64: typeof c.audioBase64 === 'string' ? c.audioBase64 : '',
+        mime: c.mime || 'audio/mp4',
+        durationMs: cleanDurationMs(c.durationMs),
+        createdAt: c.createdAt || null,
+      }));
+  }
+  return view;
+}
+function sortedCalls() {
+  return Object.values(db.calls).sort((a, b) => {
+    const byTime = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+    if (byTime !== 0) return byTime;
+    return (b._seq || 0) - (a._seq || 0);
+  });
+}
+// Lazy expiry/TTL, run on every comms access: ringing calls nobody
+// answered become 'missed', over-long calls end, old chunk audio is
+// purged (metadata/seq stay so polling never replays), and stored
+// threads/calls are capped so data.json cannot grow without bound.
+function cleanupComms() {
+  const now = Date.now();
+  let changed = false;
+  for (const call of Object.values(db.calls)) {
+    const created = Date.parse(call.createdAt || '') || now;
+    if (call.status === 'ringing' && now - created > CALL_RING_MS) {
+      call.status = 'missed';
+      call.endedAt = nowIso();
+      call.endReason = 'no-answer';
+      changed = true;
+    }
+    if (call.status === 'active') {
+      const answered = Date.parse(call.answeredAt || '') || created;
+      if (now - answered > CALL_MAX_MS) {
+        call.status = 'ended';
+        call.endedAt = nowIso();
+        call.endReason = 'max-duration';
+        changed = true;
+      }
+    }
+    if (Array.isArray(call.chunks)) {
+      const endedAt = Date.parse(call.endedAt || '') || 0;
+      for (const c of call.chunks) {
+        if (!c.audioBase64) continue;
+        const at = Date.parse(c.createdAt || '') || now;
+        if (now - at > CHUNK_AUDIO_TTL_MS
+            || (endedAt && now - endedAt > 5 * 60 * 1000)) {
+          c.audioBase64 = '';
+          changed = true;
+        }
+      }
+      if (call.chunks.length > MAX_CALL_CHUNKS) {
+        call.chunks = call.chunks.slice(-MAX_CALL_CHUNKS);
+        changed = true;
+      }
+    }
+  }
+  // Voice notes in threads: audio purged after 30 days (text stays),
+  // so data.json cannot grow without bound on the ephemeral disk.
+  for (const t of Object.values(db.threads)) {
+    for (const m of t.messages || []) {
+      if (m.kind === 'voice' && m.audioBase64) {
+        const at = Date.parse(m.createdAt || '') || now;
+        if (now - at > 30 * 24 * 60 * 60 * 1000) {
+          m.audioBase64 = '';
+          changed = true;
+        }
+      }
+    }
+  }
+  const threads = sortedThreads();
+  for (const t of threads.slice(MAX_THREADS_KEPT)) {
+    delete db.threads[t.id];
+    changed = true;
+  }
+  const calls = sortedCalls();
+  for (const c of calls.slice(MAX_CALLS_KEPT)) {
+    if (c.status === 'ringing' || c.status === 'active') continue;
+    delete db.calls[c.id];
+    changed = true;
+  }
+  return changed;
+}
+// Late binding like papers: a line/bus/all thread (and a still
+// ringing/active call) also reaches a worker whose profile registers
+// after it was created.
+function backfillCommsForProfile(profile) {
+  const pr = profileView(profile);
+  if (!pr.phoneCode) return 0;
+  let added = 0;
+  for (const thread of Object.values(db.threads)) {
+    if (!Array.isArray(thread.participants)) thread.participants = [];
+    if (thread.participants.some(
+      (pt) => cleanPhoneCode(pt.phoneCode) === pr.phoneCode)) continue;
+    if (!profileMatchesDocument(pr, thread)) continue;
+    thread.participants.push(participantOf(pr));
+    added++;
+  }
+  cleanupComms();
+  for (const call of Object.values(db.calls)) {
+    if (call.status !== 'ringing' && call.status !== 'active') continue;
+    if (!Array.isArray(call.participants)) call.participants = [];
+    if (call.participants.some(
+      (pt) => cleanPhoneCode(pt.phoneCode) === pr.phoneCode)) continue;
+    if (!profileMatchesDocument(pr, call)) continue;
+    call.participants.push({ ...participantOf(pr), state: 'ringing', answeredAt: null });
+    added++;
+  }
+  return added;
+}
+// A regenerated phoneCode (reinstall) keeps its threads/calls: move
+// participant rows + worker target from stale codes of the same worker.
+function migrateCommsForProfile(current, staleCodes) {
+  const cur = profileView(current);
+  let moved = 0;
+  const moveIn = (record) => {
+    if (!Array.isArray(record.participants)) record.participants = [];
+    for (const code of staleCodes) {
+      const already = record.participants.some(
+        (pt) => cleanPhoneCode(pt.phoneCode) === cur.phoneCode);
+      for (const pt of record.participants) {
+        if (cleanPhoneCode(pt.phoneCode) !== code) continue;
+        if (already) pt.phoneCode = '';
+        else {
+          pt.phoneCode = cur.phoneCode;
+          if (!pt.firstName) pt.firstName = cur.firstName;
+          if (!pt.surname) pt.surname = cur.surname;
+          moved++;
+        }
+      }
+      record.participants = record.participants.filter(
+        (pt) => cleanPhoneCode(pt.phoneCode));
+      if (cleanPhoneCode(record.targetPhoneCode) === code) {
+        record.targetPhoneCode = cur.phoneCode;
+      }
+    }
+  };
+  for (const t of Object.values(db.threads)) moveIn(t);
+  for (const c of Object.values(db.calls)) moveIn(c);
+  return moved;
+}
+function nextSeqOf(collection) {
+  return Object.values(collection)
+    .reduce((max, d) => Math.max(max, d._seq || 0), 0) + 1;
+}
+function recipientWarning(count, what) {
+  return count === 0
+    ? 'no registered worker matches this target yet; the ' + what
+      + ' is stored and will reach the worker when their profile '
+      + 'registers from the subsidiary app'
+    : null;
+}
+
+// Heartbeat/sheet -> profile: the subsidiary sends deviceCode (its
+// phoneCode) plus its own worker name fields. Upsert the profile from
+// non-empty fields only, so a wiped server re-learns the worker from
+// ordinary traffic and line/bus stay current. A heartbeat with no
+// worker name at all only refreshes lastSeen of a known profile.
+function upsertProfileFromTraffic(body, line, busNumber, lastSeen) {
+  const code = cleanPhoneCode(body.phoneCode || body.deviceCode
+    || body.workerPhoneCode);
+  if (!code) return null;
+  const firstName = firstCleanText(
+    [body.workerFirstName, body.profileFirstName], MAX_NAME_CHARS);
+  const surname = firstCleanText(
+    [body.workerSurname, body.profileSurname], MAX_NAME_CHARS);
+  const existing = db.profiles[code] ? profileView(db.profiles[code]) : null;
+  if (!existing && !firstName && !surname) return null;
+  const role = normalizeProfileRole(body.workerRole || body.profileRole)
+    || (existing ? existing.role : '');
+  const phone = firstCleanText(
+    [body.workerPhone, body.profilePhone], MAX_PHONE_CHARS);
+  const profile = {
+    phoneCode: code,
+    firstName: firstName || (existing ? existing.firstName : ''),
+    surname: surname || (existing ? existing.surname : ''),
+    phone: phone || (existing ? existing.phone : ''),
+    role,
+    line: isValidLine(line) ? normalizeLineRef(line)
+      : (existing ? existing.line : ''),
+    busNumber: cleanShortText(busNumber, MAX_BUS_NUMBER_CHARS)
+      || (existing ? existing.busNumber : ''),
+    photo: existing ? existing.photo : '',
+    updatedAt: existing ? existing.updatedAt : lastSeen,
+    lastSeen,
+  };
+  db.profiles[code] = profile;
+  migrateStaleProfiles(profile);
+  backfillDeliveriesForProfile(profile);
+  backfillCommsForProfile(profile);
+  return profile;
+}
 function touchProfilesFromHeartbeat(body, device) {
-  const codes = [body.phoneCode, body.workerPhoneCode,
-    body.collectorPhoneCode, body.driverPhoneCode]
+  upsertProfileFromTraffic(body, body.line,
+    firstCleanText([body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS),
+    device.lastSeen);
+  // Legacy collector/driver phone codes, if a future app sends them.
+  const codes = [body.collectorPhoneCode, body.driverPhoneCode]
     .map(cleanPhoneCode).filter(Boolean);
   for (const code of [...new Set(codes)]) {
     const profile = db.profiles[code];
     if (!profile) continue;
     profile.lastSeen = device.lastSeen;
-    if (isValidLine(body.line)) profile.line = String(body.line).trim();
+    if (isValidLine(body.line)) profile.line = normalizeLineRef(body.line);
     const busNumber = firstCleanText(
       [body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS);
     if (busNumber) profile.busNumber = busNumber;
@@ -1168,7 +1751,7 @@ const server = http.createServer(async (req, res) => {
           // Valid line when sent; missing/invalid keeps previous,
           // and a brand-new v14 device (no line ever) defaults to "101".
           line: isValidLine(body.line)
-            ? String(body.line).trim()
+            ? normalizeLineRef(body.line)
             : (previous.line || '101'),
           collector: collectorName,
           collectorName,
@@ -1218,7 +1801,7 @@ const server = http.createServer(async (req, res) => {
           if (!isValidLine(body.line)) {
             return sendJson(res, 400, { error: 'line must be one of ' + [...LINE_REFS].join(', ') });
           }
-          line = String(body.line).trim();
+          line = normalizeLineRef(body.line);
         }
         let photo = existing.photo;
         if (body.photo != null && String(body.photo).trim() !== '') {
@@ -1244,8 +1827,17 @@ const server = http.createServer(async (req, res) => {
           lastSeen: now,
         };
         db.profiles[phoneCode] = profile;
+        // v12.1: follow the worker across a regenerated phoneCode and
+        // deliver papers sent before this profile (re)registered.
+        const migrated = migrateStaleProfiles(profile);
+        const backfilled = backfillDeliveriesForProfile(profile);
+  backfillCommsForProfile(profile);
         await saveDb();
-        return sendJson(res, 200, { ok: true, profile: profileView(profile) });
+        return sendJson(res, 200, {
+          ok: true, profile: profileView(profile),
+          migratedDeliveries: migrated, backfilledDocuments: backfilled,
+          serverVersion: VERSION,
+        });
       }
 
       // GET /api/profiles?q=...  (v10; no q = all profiles)
@@ -1289,7 +1881,7 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'kind must be summons, document or notice' });
         }
         const targetPhoneCode = cleanPhoneCode(body.targetPhoneCode);
-        const line = isValidLine(body.line) ? String(body.line).trim() : '';
+        const line = isValidLine(body.line) ? normalizeLineRef(body.line) : '';
         const busNumber = cleanShortText(body.busNumber, MAX_BUS_NUMBER_CHARS) || '';
         if (targetType === 'worker' && !targetPhoneCode) {
           return sendJson(res, 400, { error: 'targetPhoneCode required for worker target' });
@@ -1311,7 +1903,7 @@ const server = http.createServer(async (req, res) => {
           recipients = allProfiles.filter((pr) => pr.line === line);
         } else if (targetType === 'bus') {
           recipients = allProfiles.filter(
-            (pr) => pr.line === line && pr.busNumber === busNumber);
+            (pr) => pr.line === line && busNumbersMatch(pr.busNumber, busNumber));
         } else {
           recipients = allProfiles;
         }
@@ -1348,7 +1940,20 @@ const server = http.createServer(async (req, res) => {
         };
         db.documents[document.id] = document;
         await saveDb();
-        return sendJson(res, 200, { ok: true, document: documentView(document) });
+        // v12.1: never a silent 0. The document is kept and will be
+        // delivered when a matching profile registers (backfill), but
+        // central must tell the sender nobody has it yet.
+        return sendJson(res, 200, {
+          ok: true,
+          document: documentView(document),
+          recipientCount: deliveries.length,
+          warning: deliveries.length === 0
+            ? 'no registered worker matches this target yet; '
+              + 'the paper is stored and will arrive when the worker '
+              + 'profile registers from the subsidiary app'
+            : null,
+          serverVersion: VERSION,
+        });
       }
 
       // GET /api/documents  (v10, newest first, with deliveries)
@@ -1366,7 +1971,11 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'phoneCode required' });
         }
         const now = nowIso();
-        let changed = false;
+        // v12.1: papers sent before this profile registered (or to
+        // its line/bus/all) join the inbox now, not never.
+        const myProfile = db.profiles[phoneCode] || null;
+        let changed = myProfile
+          ? backfillDeliveriesForProfile(myProfile) > 0 : false;
         const documents = [];
         for (const record of sortedDocuments()) {
           const deliveries = Array.isArray(record.deliveries)
@@ -1384,7 +1993,13 @@ const server = http.createServer(async (req, res) => {
           documents.push({ ...view, myStatus: myDelivery.status, myDelivery });
         }
         if (changed) await saveDb();
-        return sendJson(res, 200, { documents });
+        return sendJson(res, 200, {
+          documents,
+          phoneCode,
+          profileRegistered: !!myProfile,
+          profile: myProfile ? profileView(myProfile) : null,
+          serverVersion: VERSION,
+        });
       }
 
       // POST /api/documents/ack  (v10) {id, phoneCode, action}
@@ -1424,6 +2039,412 @@ const server = http.createServer(async (req, res) => {
         }
         await saveDb();
         return sendJson(res, 200, { ok: true, document: documentView(record) });
+      }
+
+
+      // ---------- communication (v13): threads + push-to-talk calls ----------
+      // POST /api/threads — CENTRAL ONLY creates a conversation.
+      // {actorRole:"central", targetType, targetPhoneCode, line,
+      //  busNumber, title, text|audioBase64, sender}
+      if (method === 'POST' && pathname === '/api/threads') {
+        const body = await readBody(req);
+        if (!isCentralActor(body)) {
+          return sendJson(res, 403, {
+            error: 'only the central can start a conversation; '
+              + 'workers reply inside a conversation the central opened',
+          });
+        }
+        const target = resolveTarget(body);
+        if (target.error) return sendJson(res, 400, { error: target.error });
+        const sender = normalizeSheetText(body.sender, MAX_DOC_SENDER_CHARS, false)
+          || 'المركز';
+        const first = messageFromBody(body, 'central', '', sender);
+        if (!first) {
+          return sendJson(res, 400, { error: 'text or voice message required' });
+        }
+        cleanupComms();
+        const now = nowIso();
+        const thread = {
+          id: generateId(),
+          targetType: target.targetType,
+          targetPhoneCode: target.targetPhoneCode,
+          line: target.line,
+          busNumber: target.busNumber,
+          title: normalizeSheetText(body.title, MAX_DOC_TITLE_CHARS, false),
+          sender,
+          createdAt: now,
+          updatedAt: now,
+          participants: target.recipients.map(participantOf),
+          messages: [first],
+          _seq: nextSeqOf(db.threads),
+        };
+        db.threads[thread.id] = thread;
+        cleanupComms();
+        await saveDb();
+        return sendJson(res, 200, {
+          ok: true,
+          thread: threadView(thread, { withMessages: true }),
+          recipientCount: thread.participants.length,
+          warning: recipientWarning(thread.participants.length, 'message'),
+          serverVersion: VERSION,
+        });
+      }
+
+      // GET /api/threads — central list, newest activity first.
+      if (method === 'GET' && pathname === '/api/threads') {
+        if (cleanupComms()) await saveDb();
+        return sendJson(res, 200, {
+          threads: sortedThreads().map((t) => threadView(t)),
+          serverVersion: VERSION,
+        });
+      }
+
+      // GET /api/comms/inbox?phoneCode=X — the worker poll: my
+      // conversations (with unread counts) + calls ringing/active
+      // for me. Fetching marks central messages delivered (not read).
+      if (method === 'GET' && pathname === '/api/comms/inbox') {
+        const phoneCode = cleanPhoneCode(url.searchParams.get('phoneCode'));
+        if (!phoneCode) {
+          return sendJson(res, 400, { error: 'phoneCode required' });
+        }
+        let changed = cleanupComms();
+        const myProfile = db.profiles[phoneCode] || null;
+        if (myProfile && backfillCommsForProfile(myProfile) > 0) changed = true;
+        const threads = [];
+        let unreadTotal = 0;
+        for (const thread of sortedThreads()) {
+          if (!threadParticipants(thread).some(
+            (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode)) continue;
+          for (const m of thread.messages || []) {
+            if (m.senderRole === 'central'
+                && !(m.deliveredTo || []).includes(phoneCode)) {
+              m.deliveredTo = [...(m.deliveredTo || []), phoneCode];
+              changed = true;
+            }
+          }
+          const view = threadView(thread, { forPhoneCode: phoneCode });
+          unreadTotal += view.unreadCount;
+          threads.push(view);
+        }
+        const calls = sortedCalls()
+          .filter((c) => (c.status === 'ringing' || c.status === 'active')
+            && callParticipants(c).some(
+              (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode))
+          .map((c) => callView(c));
+        if (changed) await saveDb();
+        return sendJson(res, 200, {
+          threads,
+          calls,
+          unreadTotal,
+          phoneCode,
+          profileRegistered: !!myProfile,
+          serverVersion: VERSION,
+        });
+      }
+
+      // GET /api/threads/:id?role=central | ?phoneCode=X
+      // Opening a thread marks the other side's messages read.
+      const threadMatch = pathname.match(/^\/api\/threads\/([^/]+)$/);
+      if (method === 'GET' && threadMatch) {
+        const thread = db.threads[decodeURIComponent(threadMatch[1])];
+        if (!thread) return sendJson(res, 404, { error: 'not found' });
+        const phoneCode = cleanPhoneCode(url.searchParams.get('phoneCode'));
+        const asCentral = url.searchParams.get('role') === 'central' && !phoneCode;
+        if (!asCentral) {
+          if (!phoneCode) {
+            return sendJson(res, 400, { error: 'phoneCode required' });
+          }
+          if (!threadParticipants(thread).some(
+            (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode)) {
+            return sendJson(res, 403, { error: 'not a participant' });
+          }
+        }
+        let changed = cleanupComms();
+        for (const m of thread.messages || []) {
+          if (!Array.isArray(m.readBy)) m.readBy = [];
+          if (asCentral && m.senderRole === 'worker'
+              && !m.readBy.includes('central')) {
+            m.readBy.push('central');
+            changed = true;
+          }
+          if (!asCentral && m.senderRole === 'central'
+              && !m.readBy.includes(phoneCode)) {
+            m.readBy.push(phoneCode);
+            if (!(m.deliveredTo || []).includes(phoneCode)) {
+              m.deliveredTo = [...(m.deliveredTo || []), phoneCode];
+            }
+            changed = true;
+          }
+        }
+        if (changed) await saveDb();
+        return sendJson(res, 200, {
+          thread: threadView(thread, {
+            withMessages: true,
+            forPhoneCode: asCentral ? '' : phoneCode,
+          }),
+          serverVersion: VERSION,
+        });
+      }
+
+      // POST /api/threads/:id/messages — central continues its own
+      // thread, OR a participant worker REPLIES (the only worker
+      // write). {actorRole:"central",text|audio} | {phoneCode,text|audio}
+      const threadMsgMatch = pathname.match(/^\/api\/threads\/([^/]+)\/messages$/);
+      if (method === 'POST' && threadMsgMatch) {
+        const body = await readBody(req);
+        const thread = db.threads[decodeURIComponent(threadMsgMatch[1])];
+        if (!thread) return sendJson(res, 404, { error: 'not found' });
+        let message;
+        if (isCentralActor(body)) {
+          const sender = normalizeSheetText(body.sender, MAX_DOC_SENDER_CHARS, false)
+            || thread.sender || 'المركز';
+          message = messageFromBody(body, 'central', '', sender);
+        } else {
+          const phoneCode = cleanPhoneCode(body.phoneCode);
+          if (!phoneCode) {
+            return sendJson(res, 403, {
+              error: 'only the central can start a conversation; '
+                + 'a worker reply needs its phoneCode inside an '
+                + 'existing conversation',
+            });
+          }
+          const me = threadParticipants(thread).find(
+            (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode);
+          if (!me) {
+            return sendJson(res, 403, { error: 'not a participant' });
+          }
+          const name = ((me.firstName || '') + ' ' + (me.surname || '')).trim()
+            || normalizeSheetText(body.senderName, MAX_NAME_CHARS, false);
+          message = messageFromBody(body, 'worker', phoneCode, name);
+        }
+        if (!message) {
+          return sendJson(res, 400, { error: 'text or voice message required' });
+        }
+        if (!Array.isArray(thread.messages)) thread.messages = [];
+        thread.messages.push(message);
+        if (thread.messages.length > MAX_THREAD_MESSAGES) {
+          thread.messages = thread.messages.slice(-MAX_THREAD_MESSAGES);
+        }
+        thread.updatedAt = nowIso();
+        await saveDb();
+        return sendJson(res, 200, {
+          ok: true,
+          message: messageView(message, false),
+          thread: threadView(thread),
+          serverVersion: VERSION,
+        });
+      }
+
+      // POST /api/calls — CENTRAL ONLY starts a push-to-talk call.
+      // {actorRole:"central", targetType, targetPhoneCode, line,
+      //  busNumber, sender} -> ringing session.
+      if (method === 'POST' && pathname === '/api/calls') {
+        const body = await readBody(req);
+        if (!isCentralActor(body)) {
+          return sendJson(res, 403, {
+            error: 'only the central can start a call; '
+              + 'workers answer calls the central starts',
+          });
+        }
+        const target = resolveTarget(body);
+        if (target.error) return sendJson(res, 400, { error: target.error });
+        cleanupComms();
+        const call = {
+          id: generateId(),
+          targetType: target.targetType,
+          targetPhoneCode: target.targetPhoneCode,
+          line: target.line,
+          busNumber: target.busNumber,
+          sender: normalizeSheetText(body.sender, MAX_DOC_SENDER_CHARS, false)
+            || 'المركز',
+          status: 'ringing',
+          createdAt: nowIso(),
+          answeredAt: null,
+          endedAt: null,
+          endReason: '',
+          participants: target.recipients.map((pr) => ({
+            ...participantOf(pr), state: 'ringing', answeredAt: null,
+          })),
+          chunks: [],
+          nextSeq: 1,
+          _seq: nextSeqOf(db.calls),
+        };
+        db.calls[call.id] = call;
+        await saveDb();
+        return sendJson(res, 200, {
+          ok: true,
+          call: callView(call),
+          recipientCount: call.participants.length,
+          warning: recipientWarning(call.participants.length, 'call'),
+          serverVersion: VERSION,
+        });
+      }
+
+      // GET /api/calls — central list (ringing/active first by time).
+      if (method === 'GET' && pathname === '/api/calls') {
+        if (cleanupComms()) await saveDb();
+        return sendJson(res, 200, {
+          calls: sortedCalls().map((c) => callView(c)),
+          serverVersion: VERSION,
+        });
+      }
+
+      // GET /api/calls/:id?role=central|phoneCode=X&afterSeq=N
+      // Poll during a call: state + voice chunks newer than afterSeq
+      // from the OTHER side (own chunks are not echoed back).
+      const callMatch = pathname.match(/^\/api\/calls\/([^/]+)$/);
+      if (method === 'GET' && callMatch) {
+        const call = db.calls[decodeURIComponent(callMatch[1])];
+        if (!call) return sendJson(res, 404, { error: 'not found' });
+        const phoneCode = cleanPhoneCode(url.searchParams.get('phoneCode'));
+        const asCentral = url.searchParams.get('role') === 'central' && !phoneCode;
+        if (!asCentral) {
+          if (!phoneCode) {
+            return sendJson(res, 400, { error: 'phoneCode required' });
+          }
+          if (!callParticipants(call).some(
+            (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode)) {
+            return sendJson(res, 403, { error: 'not a participant' });
+          }
+        }
+        if (cleanupComms()) await saveDb();
+        const afterSeq = Math.max(0,
+          parseInt(url.searchParams.get('afterSeq'), 10) || 0);
+        return sendJson(res, 200, {
+          call: callView(call, {
+            chunksAfter: afterSeq,
+            excludeFrom: asCentral ? 'central' : phoneCode,
+          }),
+          serverVersion: VERSION,
+        });
+      }
+
+      // POST /api/calls/:id/answer|reject|leave {phoneCode}
+      // POST /api/calls/:id/end {actorRole:"central"}
+      // POST /api/calls/:id/chunk {actorRole:"central"|phoneCode,
+      //                             audioBase64, durationMs}
+      const callActionMatch = pathname.match(
+        /^\/api\/calls\/([^/]+)\/(answer|reject|leave|end|chunk)$/);
+      if (method === 'POST' && callActionMatch) {
+        const body = await readBody(req);
+        const call = db.calls[decodeURIComponent(callActionMatch[1])];
+        if (!call) return sendJson(res, 404, { error: 'not found' });
+        const action = callActionMatch[2];
+        cleanupComms();
+        const now = nowIso();
+        if (action === 'end') {
+          if (!isCentralActor(body)) {
+            return sendJson(res, 403, {
+              error: 'only the central ends the call; '
+                + 'a worker leaves with /leave',
+            });
+          }
+          if (call.status === 'ringing' || call.status === 'active') {
+            call.status = 'ended';
+            call.endedAt = now;
+            call.endReason = 'central-ended';
+          }
+          await saveDb();
+          return sendJson(res, 200, { ok: true, call: callView(call) });
+        }
+        if (action === 'chunk') {
+          let from = '';
+          let fromName = '';
+          if (isCentralActor(body)) {
+            from = 'central';
+            fromName = call.sender || 'المركز';
+          } else {
+            const phoneCode = cleanPhoneCode(body.phoneCode);
+            const me = callParticipants(call).find(
+              (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode);
+            if (!phoneCode || !me) {
+              return sendJson(res, 403, { error: 'not a participant' });
+            }
+            if (me.state !== 'answered') {
+              return sendJson(res, 409, {
+                error: 'answer the call before speaking',
+              });
+            }
+            from = phoneCode;
+            fromName = ((me.firstName || '') + ' ' + (me.surname || '')).trim();
+          }
+          if (call.status !== 'active') {
+            return sendJson(res, 409, {
+              error: 'call is not active (status: ' + call.status + ')',
+            });
+          }
+          const audio = cleanAudio(body.audioBase64, MAX_CHUNK_B64_CHARS);
+          if (!audio) {
+            return sendJson(res, 400, { error: 'audioBase64 required or too large' });
+          }
+          if (!Array.isArray(call.chunks)) call.chunks = [];
+          const chunk = {
+            seq: call.nextSeq || 1,
+            from,
+            fromName,
+            audioBase64: audio,
+            mime: 'audio/mp4',
+            durationMs: cleanDurationMs(body.durationMs),
+            createdAt: now,
+          };
+          call.nextSeq = chunk.seq + 1;
+          call.chunks.push(chunk);
+          if (call.chunks.length > MAX_CALL_CHUNKS) {
+            call.chunks = call.chunks.slice(-MAX_CALL_CHUNKS);
+          }
+          await saveDb();
+          return sendJson(res, 200, {
+            ok: true, seq: chunk.seq, call: callView(call),
+          });
+        }
+        // answer / reject / leave: participant worker only.
+        const phoneCode = cleanPhoneCode(body.phoneCode);
+        const me = callParticipants(call).find(
+          (pt) => cleanPhoneCode(pt.phoneCode) === phoneCode);
+        if (!phoneCode || !me) {
+          return sendJson(res, 403, { error: 'not a participant' });
+        }
+        if (action === 'answer') {
+          if (call.status !== 'ringing' && call.status !== 'active') {
+            return sendJson(res, 409, {
+              error: 'call already ' + call.status,
+            });
+          }
+          me.state = 'answered';
+          if (!me.answeredAt) me.answeredAt = now;
+          if (call.status === 'ringing') {
+            call.status = 'active';
+            call.answeredAt = now;
+          }
+        } else if (action === 'reject') {
+          if (me.state === 'ringing') me.state = 'rejected';
+          const anyAnswered = callParticipants(call)
+            .some((pt) => pt.state === 'answered');
+          const anyRinging = callParticipants(call)
+            .some((pt) => pt.state === 'ringing');
+          if (!anyAnswered && !anyRinging
+              && (call.status === 'ringing')) {
+            call.status = 'rejected';
+            call.endedAt = now;
+            call.endReason = 'rejected';
+          }
+        } else { // leave
+          if (me.state === 'answered' || me.state === 'ringing') {
+            me.state = 'left';
+          }
+          const anyAnswered = callParticipants(call)
+            .some((pt) => pt.state === 'answered');
+          const anyRinging = callParticipants(call)
+            .some((pt) => pt.state === 'ringing');
+          if (!anyAnswered && !anyRinging
+              && (call.status === 'ringing' || call.status === 'active')) {
+            call.status = 'ended';
+            call.endedAt = now;
+            call.endReason = 'all-left';
+          }
+        }
+        await saveDb();
+        return sendJson(res, 200, { ok: true, call: callView(call) });
       }
 
       // v11: owner-assigned route polylines per line/direction.
@@ -1792,6 +2813,11 @@ const server = http.createServer(async (req, res) => {
           receivedAt: nowIso(),
           sheet: sheet,
         };
+        // v12.1: a sheet also (re)registers the worker profile, so
+        // papers can reach this phone even after a server wipe.
+        upsertProfileFromTraffic(body, db.sheets[id].line,
+          firstCleanText([body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS),
+          db.sheets[id].receivedAt);
         await saveDb();
         return sendJson(res, 200, { ok: true, id });
       }
@@ -1883,7 +2909,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & push-to-talk voice calls) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
