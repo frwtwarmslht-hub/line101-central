@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v14.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v20.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -180,7 +180,6 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const zlib = require('zlib');
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const CENTRAL_CODE = process.env.CENTRAL_CODE || '101';
@@ -189,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.2.0';
+const VERSION = '20.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -243,7 +242,7 @@ const LINE_REFS = new Set(LINES.map((l) => l.ref));
 const STAFF_ROLES = ['سائق', 'قابض'];
 
 // ---------- storage ----------
-let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, congestion: [], commsSeq: 0, commsEvents: [] };
+let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, commsSeq: 0, commsEvents: [] };
 
 function loadDb() {
   try {
@@ -264,7 +263,6 @@ function loadDb() {
       db.calls = (parsed.calls && typeof parsed.calls === 'object' && !Array.isArray(parsed.calls)) ? parsed.calls : {};
       // Pre-v14 data.json has no updates/commsSeq/commsEvents: default.
       db.updates = (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) ? parsed.updates : {};
-      db.congestion = Array.isArray(parsed.congestion) ? parsed.congestion.slice(-200) : [];
       db.commsSeq = Number.isFinite(parsed.commsSeq) ? Math.max(0, Math.trunc(parsed.commsSeq)) : 0;
       db.commsEvents = Array.isArray(parsed.commsEvents) ? parsed.commsEvents.slice(-MAX_COMMS_EVENTS) : [];
       // Never reuse a seq after a restart, even if events were capped.
@@ -276,7 +274,7 @@ function loadDb() {
     if (e.code !== 'ENOENT') {
       console.error('Warning: could not read data file, starting empty:', e.message);
     }
-    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, congestion: [], commsSeq: 0, commsEvents: [] };
+    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, commsSeq: 0, commsEvents: [] };
   }
 }
 
@@ -1199,7 +1197,7 @@ function recipientWarning(count, what) {
 // messages and calls resolve to this phone immediately, and queued
 // items backfill onto it. Re-registration scans (migrate/backfill)
 // only run when something actually changed, keeping heartbeats cheap.
-function upsertProfileFromTraffic(body, line, busNumber, lastSeen) {
+function upsertProfileFromHeartbeatOrSheet(body, line, busNumber, lastSeen) {
   const b = body || {};
   const code = cleanPhoneCode(b.phoneCode || b.deviceCode
     || b.workerPhoneCode || b.phoneId);
@@ -1283,7 +1281,7 @@ function upsertProfileFromTraffic(body, line, busNumber, lastSeen) {
   return profile;
 }
 function touchProfilesFromHeartbeat(body, device) {
-  upsertProfileFromTraffic(body, body.line,
+  upsertProfileFromHeartbeatOrSheet(body, body.line,
     firstCleanText([body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS),
     device.lastSeen);
   // Legacy collector/driver phone codes, if a future app sends them.
@@ -1304,7 +1302,7 @@ function touchProfilesFromHeartbeat(body, device) {
 // Every comms-reachable worker: explicit profiles UNION heartbeat
 // devices UNION sheet senders, deduped by phoneCode/deviceCode with
 // profile fields winning and missing fields filled from the fresher
-// traffic. This is the recipient source for papers/messages/calls —
+// heartbeat/sheet data. This is the recipient source for papers/messages/calls —
 // never sheets alone, and never only explicit profiles (pre-v14 data
 // or a wiped server may hold only heartbeats/sheets).
 function registeredWorkers() {
@@ -2053,263 +2051,6 @@ function sheetSummary(record) {
 }
 
 
-// ---------- v17: TomTom traffic flow tile proxy ----------
-// Key only from env TOMTOM_API_KEY (never in code/apps). Tiles cached
-// 5 min in memory and shared by all workers; monthly upstream cap
-// (default 150k, under TomTom free 200k) stops paid overage.
-const TOMTOM_API_KEY = process.env.TOMTOM_API_KEY || '';
-const TOMTOM_MONTHLY_CAP = Math.max(0, parseInt(process.env.TOMTOM_MONTHLY_CAP || '150000', 10) || 150000);
-const trafficCache = new Map(); // key -> {at, buf}
-let trafficMonth = ''; let trafficCount = 0;
-async function serveTrafficTile(res, z, x, y) {
-  if (!TOMTOM_API_KEY) return sendJson(res, 503, { error: 'traffic_not_configured' });
-  const key = z + '/' + x + '/' + y;
-  const now = Date.now();
-  const hit = trafficCache.get(key);
-  if (hit && now - hit.at < 5 * 60 * 1000) {
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=300', 'X-Traffic-Cache': 'hit' });
-    return res.end(hit.buf);
-  }
-  const month = new Date(now).toISOString().slice(0, 7);
-  if (month !== trafficMonth) { trafficMonth = month; trafficCount = 0; }
-  if (trafficCount >= TOMTOM_MONTHLY_CAP) return sendJson(res, 429, { error: 'traffic_monthly_cap' });
-  const upstream = 'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/'
-    + z + '/' + x + '/' + y + '?apiVersion=2&style=light&tileSize=512&key='
-    + encodeURIComponent(TOMTOM_API_KEY);
-  try {
-    const r = await fetch(upstream, { headers: { Accept: 'image/png' } });
-    if (!r.ok) return sendJson(res, 502, { error: 'traffic_upstream_' + r.status });
-    const buf = Buffer.from(await r.arrayBuffer());
-    trafficCount++;
-    if (trafficCache.size > 400) trafficCache.clear();
-    trafficCache.set(key, { at: now, buf });
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=300', 'X-Traffic-Cache': 'miss' });
-    return res.end(buf);
-  } catch (e) {
-    return sendJson(res, 502, { error: 'traffic_upstream_error' });
-  }
-}
-
-// ---------- v19: congestion alerts on bus routes (TomTom flow) ----------
-const flowCache = new Map(); // rounded point -> {at, data}
-let flowMonth = ''; let flowCount = 0;
-async function flowSegment(lat, lon) {
-  const key = lat.toFixed(4) + ',' + lon.toFixed(4);
-  const now = Date.now();
-  const hit = flowCache.get(key);
-  if (hit && now - hit.at < 4 * 60 * 1000) return hit.data;
-  if (!TOMTOM_API_KEY) return null;
-  const month = new Date(now).toISOString().slice(0, 7);
-  if (month !== flowMonth) { flowMonth = month; flowCount = 0; }
-  if (flowCount >= 20000) return null;
-  let d = null; let lastStatus = 0;
-  for (const z of [15, 12, 10]) {
-    const u = 'https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/' + z + '/json?unit=kmph&point='
-      + lat + ',' + lon + '&key=' + encodeURIComponent(TOMTOM_API_KEY);
-    const r = await fetch(u, { headers: { Accept: 'application/json' } });
-    flowCount++;
-    if (r.ok) { const j = await r.json(); d = j && j.flowSegmentData ? j.flowSegmentData : null; break; }
-    lastStatus = r.status;
-  }
-  try {
-    if (!d) return { _error: lastStatus || 'no_segment' };
-    if (flowCache.size > 600) flowCache.clear();
-    flowCache.set(key, { at: now, data: d });
-    return d;
-  } catch (e) { return null; }
-}
-// PNG decoder (8-bit RGB/RGBA) to sample TomTom raster flow colors
-// where Flow Segment Data has no coverage (e.g. Setif returns 400).
-function decodePng(buf) {
-  if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) return null;
-  let off = 8, w = 0, h = 0, depth = 0, ctype = 0; const idat = [];
-  while (off + 8 <= buf.length) {
-    const len = buf.readUInt32BE(off);
-    const type = buf.toString('ascii', off + 4, off + 8);
-    const data = buf.slice(off + 8, off + 8 + len);
-    if (type === 'IHDR') {
-      w = data.readUInt32BE(0); h = data.readUInt32BE(4);
-      depth = data[8]; ctype = data[9];
-    } else if (type === 'IDAT') idat.push(data);
-    else if (type === 'IEND') break;
-    off += 12 + len;
-  }
-  if (!w || depth !== 8 || (ctype !== 6 && ctype !== 2)) return null;
-  const bpp = ctype === 6 ? 4 : 3;
-  const raw = zlib.inflateSync(Buffer.concat(idat));
-  const stride = w * bpp;
-  const out = Buffer.alloc(h * stride);
-  for (let y = 0; y < h; y++) {
-    const filter = raw[y * (stride + 1)];
-    const row = raw.slice(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-    const prev = y > 0 ? out.slice((y - 1) * stride, y * stride) : null;
-    const cur = out.slice(y * stride, (y + 1) * stride);
-    for (let i = 0; i < stride; i++) {
-      const a = i >= bpp ? cur[i - bpp] : 0;
-      const b = prev ? prev[i] : 0;
-      const c = prev && i >= bpp ? prev[i - bpp] : 0;
-      let v = row[i];
-      if (filter === 1) v = (v + a) & 255;
-      else if (filter === 2) v = (v + b) & 255;
-      else if (filter === 3) v = (v + ((a + b) >> 1)) & 255;
-      else if (filter === 4) {
-        const pa = Math.abs(b - c), pb = Math.abs(a - c),
-          pc = Math.abs(a + b - 2 * c);
-        v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
-      }
-      cur[i] = v;
-    }
-  }
-  return { w, h, bpp, data: out };
-}
-async function rasterFlowAt(lat, lon) {
-  for (const z of [15, 13, 11]) {
-    const r = await rasterFlowAtZoom(lat, lon, z).catch(() => null);
-    if (r && !r._error) return r;
-    if (z === 11) return r;
-  }
-  return null;
-}
-async function rasterFlowAtZoom(lat, lon, z) {
-  const n = Math.pow(2, z);
-  const xf = (lon + 180) / 360 * n;
-  const sin = Math.sin(lat * Math.PI / 180);
-  const yf = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * n;
-  const tx = Math.floor(xf), ty = Math.floor(yf);
-  const px = Math.floor((xf - tx) * 256), py = Math.floor((yf - ty) * 256);
-  const u = 'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/'
-    + z + '/' + tx + '/' + ty + '?apiVersion=2&style=light&tileSize=256&key='
-    + encodeURIComponent(TOMTOM_API_KEY);
-  const r = await fetch(u, { headers: { Accept: 'image/png' } });
-  if (!r.ok) return null;
-  const img = decodePng(Buffer.from(await r.arrayBuffer()));
-  if (!img) return null;
-  // palette: green free, yellow slow, red congested (light style)
-  const palette = [
-    { name: 'green', rgb: [42, 229, 123], ratio: 0.9, cur: 45, free: 50 },
-    { name: 'yellow', rgb: [255, 193, 5], ratio: 0.5, cur: 22, free: 45 },
-    { name: 'red', rgb: [251, 45, 9], ratio: 0.28, cur: 12, free: 45 },
-    { name: 'darkred', rgb: [173, 0, 0], ratio: 0.15, cur: 7, free: 45 },
-  ];
-  const counts = {};
-  let opaque = 0;
-  for (let i = 0; i < img.w * img.h; i++) {
-    const j = i * img.bpp;
-    if (img.bpp === 4 && img.data[j + 3] < 120) continue;
-    opaque++;
-  }
-  counts._opaque = opaque; counts._size = img.w + 'x' + img.h + 'x' + img.bpp;
-  for (let dy = -14; dy <= 14; dy++) for (let dx = -14; dx <= 14; dx++) {
-    const x = px + dx, y = py + dy;
-    if (x < 0 || y < 0 || x >= img.w || y >= img.h) continue;
-    const i = (y * img.w + x) * img.bpp;
-    const R = img.data[i], G = img.data[i + 1], B = img.data[i + 2];
-    const A = img.bpp === 4 ? img.data[i + 3] : 255;
-    if (A < 120) continue;
-    let best = null, bestD = 1e9;
-    for (const c of palette) {
-      const d = (R - c.rgb[0]) ** 2 + (G - c.rgb[1]) ** 2 + (B - c.rgb[2]) ** 2;
-      if (d < bestD) { bestD = d; best = c; }
-    }
-    if (bestD < 12000) counts[best.name] = (counts[best.name] || 0) + 1;
-  }
-  const order = ['darkred', 'red', 'yellow', 'green'];
-  for (const name of order) {
-    if ((counts[name] || 0) >= 3) {
-      const c = palette.find((x) => x.name === name);
-      return { currentSpeed: c.cur, freeFlowSpeed: c.free,
-        confidence: 0.8, source: 'raster-' + name, counts };
-    }
-  }
-  return { _error: 'no_color', counts };
-}
-
-// Bus-based congestion: TomTom flow has no Algeria coverage (tiles
-// transparent, segment API 400), so ETUS buses themselves are sensors.
-// Alert when 2+ buses are slow on same segment, or one bus stays slow
-// across two checks >=150s apart. Cooldown 20 min per segment.
-const slowReports = new Map();
-function busCongestion(body) {
-  const line = String(body.line || '').trim().slice(0, 10);
-  const bus = String(body.bus || '').trim().slice(0, 20);
-  const from = String(body.currentFrom || '').trim().slice(0, 80);
-  const to = String(body.currentTo || '').trim().slice(0, 80);
-  const speed = Number(body.speedKmh);
-  if (!line || !from || !to || !Number.isFinite(speed)) return [];
-  const key = line + '|' + from + '|' + to;
-  const now = Date.now();
-  if (speed > 14) { // moving again: clear this bus from segment
-    const r = slowReports.get(key);
-    if (r) { r.buses.delete(bus); if (!r.buses.size) slowReports.delete(key); }
-    return [];
-  }
-  let r = slowReports.get(key);
-  if (!r) { r = { buses: new Map(), firstAt: now }; slowReports.set(key, r); }
-  const prev = r.buses.get(bus);
-  r.buses.set(bus, now);
-  const sustained = prev && now - prev >= 150000;
-  if (r.buses.size < 2 && !sustained) return [];
-  if (!Array.isArray(db.congestion)) db.congestion = [];
-  const existing = db.congestion.find((a) => a.line === line && a.from === from
-    && a.to === to && now - a.atMs < 20 * 60 * 1000);
-  if (existing) return [{ ...existing, isNew: false }];
-  const severity = speed <= 7 ? 'ازدحام شديد' : 'ازدحام';
-  const alert = {
-    id: 'cong-' + now + '-' + Math.random().toString(36).slice(2, 8),
-    at: new Date(now).toISOString(), atMs: now, line, bus, from, to,
-    currentSpeed: Math.round(speed), freeFlowSpeed: null, severity,
-    source: 'etus-buses', slowBuses: r.buses.size,
-    message: 'خط ' + line + ': ' + severity + ' بين ' + from + ' و' + to
-      + ' (حافلاتنا بطيئة هناك: ' + Math.round(speed) + ' كم/س)',
-  };
-  db.congestion.push(alert);
-  if (db.congestion.length > 200) db.congestion = db.congestion.slice(-200);
-  saveDb();
-  return [{ ...alert, isNew: true }];
-}
-
-async function checkCongestion(body) {
-  const line = String(body.line || '').trim().slice(0, 10);
-  const bus = String(body.bus || '').trim().slice(0, 20);
-  const points = Array.isArray(body.points) ? body.points.slice(0, 8) : [];
-  const alerts = []; const checked = [];
-  if (!Array.isArray(db.congestion)) db.congestion = [];
-  for (const pt of points) {
-    const lat = Number(pt.lat), lon = Number(pt.lon);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-    const from = String(pt.from || '').trim().slice(0, 80);
-    const to = String(pt.to || '').trim().slice(0, 80);
-    let d = await flowSegment(lat, lon);
-    if (!d || d._error) d = await rasterFlowAt(lat, lon).catch(() => null);
-    if (!d || d._error) { checked.push({ from, to, ok: false, error: d ? d._error : 'no_data', counts: d ? d.counts : undefined }); continue; }
-    const cur = Number(d.currentSpeed), free = Number(d.freeFlowSpeed);
-    const conf = Number(d.confidence);
-    const ratio = free > 0 ? cur / free : 1;
-    checked.push({ from, to, ok: true, currentSpeed: cur, freeFlowSpeed: free, ratio: Math.round(ratio * 100) / 100 });
-    const congested = !d.roadClosure && free >= 20 && cur <= 30 && ratio <= 0.55
-      && (!Number.isFinite(conf) || conf >= 0.4);
-    if (!congested && !d.roadClosure) continue;
-    const now = Date.now();
-    const existing = db.congestion.find((a) => a.line === line && a.from === from
-      && a.to === to && now - a.atMs < 20 * 60 * 1000);
-    if (existing) { alerts.push({ ...existing, isNew: false }); continue; }
-    const severity = d.roadClosure ? 'طريق مغلق' : (ratio <= 0.35 ? 'ازدحام شديد' : 'ازدحام');
-    const alert = {
-      id: 'cong-' + now + '-' + Math.random().toString(36).slice(2, 8),
-      at: new Date(now).toISOString(), atMs: now, line, bus, from, to,
-      lat, lon, currentSpeed: cur, freeFlowSpeed: free,
-      ratio: Math.round(ratio * 100) / 100, severity,
-      message: 'خط ' + line + ': ' + severity + ' بين ' + from + ' و' + to
-        + ' (السرعة ' + cur + ' بدل ' + free + ' كم/س)',
-    };
-    db.congestion.push(alert);
-    if (db.congestion.length > 200) db.congestion = db.congestion.slice(-200);
-    alerts.push({ ...alert, isNew: true });
-  }
-  if (alerts.some((a) => a.isNew)) await saveDb();
-  return { alerts: alerts.concat(busCongestion(body)), checked };
-}
-
 // ---------- server ----------
 loadDb();
 
@@ -2345,13 +2086,6 @@ const server = http.createServer(async (req, res) => {
     // visible to passengers on it (same rules as /public/buses).
     if (method === 'GET' && pathname === '/public/lines') {
       const counts = {};
-  let opaque = 0;
-  for (let i = 0; i < img.w * img.h; i++) {
-    const j = i * img.bpp;
-    if (img.bpp === 4 && img.data[j + 3] < 120) continue;
-    opaque++;
-  }
-  counts._opaque = opaque; counts._size = img.w + 'x' + img.h + 'x' + img.bpp;
       for (const bus of publicBuses(null)) {
         counts[bus.line] = (counts[bus.line] || 0) + 1;
       }
@@ -2380,33 +2114,6 @@ const server = http.createServer(async (req, res) => {
       const code = req.headers['x-central-code'];
       if (!code || code !== CENTRAL_CODE) {
         return sendJson(res, 401, { error: 'unauthorized' });
-      }
-
-      // GET /api/traffic/{z}/{x}/{y}.png — TomTom flow tile proxy (v17)
-      const tm = pathname.match(/^\/api\/traffic\/(\d+)\/(\d+)\/(\d+)\.png$/);
-      if (method === 'GET' && tm) {
-        const z = +tm[1], x = +tm[2], y = +tm[3];
-        const max = Math.pow(2, z);
-        if (z < 10 || z > 18 || x >= max || y >= max) {
-          return sendJson(res, 400, { error: 'bad_tile' });
-        }
-        return serveTrafficTile(res, z, x, y);
-      }
-
-      // POST /api/congestion/check — worker sends route-ahead points
-      if (method === 'POST' && pathname === '/api/congestion/check') {
-        const body = await readBody(req);
-        const out = await checkCongestion(body || {});
-        return sendJson(res, 200, { ok: true, ...out },
-          { 'Cache-Control': 'no-store' });
-      }
-      // GET /api/congestion — latest alerts for central
-      if (method === 'GET' && pathname === '/api/congestion') {
-        const since = Number(url.searchParams.get('since') || 0) || 0;
-        const list = (Array.isArray(db.congestion) ? db.congestion : [])
-          .filter((a) => a.atMs > since).slice(-50).reverse();
-        return sendJson(res, 200, { ok: true, alerts: list },
-          { 'Cache-Control': 'no-store' });
       }
 
       // POST /api/heartbeat
@@ -3890,7 +3597,7 @@ const server = http.createServer(async (req, res) => {
         // v12.1/v14: a sheet also (re)registers the worker profile,
         // so papers/messages/calls can reach this phone even after a
         // server wipe (sheet names count as registration names).
-        upsertProfileFromTraffic({
+        upsertProfileFromHeartbeatOrSheet({
           ...body,
           collectorName: body.collectorName || sheet.collector,
           collectorFullName: sheetCollectorFullName,
