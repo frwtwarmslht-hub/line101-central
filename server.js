@@ -180,6 +180,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const CENTRAL_CODE = process.env.CENTRAL_CODE || '101';
@@ -188,7 +189,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.0.2';
+const VERSION = '19.1.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2117,6 +2118,97 @@ async function flowSegment(lat, lon) {
     return d;
   } catch (e) { return null; }
 }
+// PNG decoder (8-bit RGB/RGBA) to sample TomTom raster flow colors
+// where Flow Segment Data has no coverage (e.g. Setif returns 400).
+function decodePng(buf) {
+  if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) return null;
+  let off = 8, w = 0, h = 0, depth = 0, ctype = 0; const idat = [];
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.slice(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      w = data.readUInt32BE(0); h = data.readUInt32BE(4);
+      depth = data[8]; ctype = data[9];
+    } else if (type === 'IDAT') idat.push(data);
+    else if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  if (!w || depth !== 8 || (ctype !== 6 && ctype !== 2)) return null;
+  const bpp = ctype === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = w * bpp;
+  const out = Buffer.alloc(h * stride);
+  for (let y = 0; y < h; y++) {
+    const filter = raw[y * (stride + 1)];
+    const row = raw.slice(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    const prev = y > 0 ? out.slice((y - 1) * stride, y * stride) : null;
+    const cur = out.slice(y * stride, (y + 1) * stride);
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? cur[i - bpp] : 0;
+      const b = prev ? prev[i] : 0;
+      const c = prev && i >= bpp ? prev[i - bpp] : 0;
+      let v = row[i];
+      if (filter === 1) v = (v + a) & 255;
+      else if (filter === 2) v = (v + b) & 255;
+      else if (filter === 3) v = (v + ((a + b) >> 1)) & 255;
+      else if (filter === 4) {
+        const pa = Math.abs(b - c), pb = Math.abs(a - c),
+          pc = Math.abs(a + b - 2 * c);
+        v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+      }
+      cur[i] = v;
+    }
+  }
+  return { w, h, bpp, data: out };
+}
+async function rasterFlowAt(lat, lon) {
+  const z = 15, n = Math.pow(2, z);
+  const xf = (lon + 180) / 360 * n;
+  const sin = Math.sin(lat * Math.PI / 180);
+  const yf = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * n;
+  const tx = Math.floor(xf), ty = Math.floor(yf);
+  const px = Math.floor((xf - tx) * 256), py = Math.floor((yf - ty) * 256);
+  const u = 'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/'
+    + z + '/' + tx + '/' + ty + '?apiVersion=2&style=light&tileSize=256&key='
+    + encodeURIComponent(TOMTOM_API_KEY);
+  const r = await fetch(u, { headers: { Accept: 'image/png' } });
+  if (!r.ok) return null;
+  const img = decodePng(Buffer.from(await r.arrayBuffer()));
+  if (!img) return null;
+  // palette: green free, yellow slow, red congested (light style)
+  const palette = [
+    { name: 'green', rgb: [42, 229, 123], ratio: 0.9, cur: 45, free: 50 },
+    { name: 'yellow', rgb: [255, 193, 5], ratio: 0.5, cur: 22, free: 45 },
+    { name: 'red', rgb: [251, 45, 9], ratio: 0.28, cur: 12, free: 45 },
+    { name: 'darkred', rgb: [173, 0, 0], ratio: 0.15, cur: 7, free: 45 },
+  ];
+  const counts = {};
+  for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) {
+    const x = px + dx, y = py + dy;
+    if (x < 0 || y < 0 || x >= img.w || y >= img.h) continue;
+    const i = (y * img.w + x) * img.bpp;
+    const R = img.data[i], G = img.data[i + 1], B = img.data[i + 2];
+    const A = img.bpp === 4 ? img.data[i + 3] : 255;
+    if (A < 120) continue;
+    let best = null, bestD = 1e9;
+    for (const c of palette) {
+      const d = (R - c.rgb[0]) ** 2 + (G - c.rgb[1]) ** 2 + (B - c.rgb[2]) ** 2;
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    if (bestD < 12000) counts[best.name] = (counts[best.name] || 0) + 1;
+  }
+  const order = ['darkred', 'red', 'yellow', 'green'];
+  for (const name of order) {
+    if ((counts[name] || 0) >= 3) {
+      const c = palette.find((x) => x.name === name);
+      return { currentSpeed: c.cur, freeFlowSpeed: c.free,
+        confidence: 0.8, source: 'raster-' + name, counts };
+    }
+  }
+  return null;
+}
+
 async function checkCongestion(body) {
   const line = String(body.line || '').trim().slice(0, 10);
   const bus = String(body.bus || '').trim().slice(0, 20);
@@ -2128,7 +2220,8 @@ async function checkCongestion(body) {
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
     const from = String(pt.from || '').trim().slice(0, 80);
     const to = String(pt.to || '').trim().slice(0, 80);
-    const d = await flowSegment(lat, lon);
+    let d = await flowSegment(lat, lon);
+    if (!d || d._error) d = await rasterFlowAt(lat, lon).catch(() => null);
     if (!d || d._error) { checked.push({ from, to, ok: false, error: d ? d._error : 'no_data' }); continue; }
     const cur = Number(d.currentSpeed), free = Number(d.freeFlowSpeed);
     const conf = Number(d.confidence);
