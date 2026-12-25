@@ -1,3 +1,4 @@
+# v14.0.0: registration fix + long-poll comms signaling + in-app update + full-name compat.
 # v10.0.0: worker profiles + company documents/inbox/ack (secret /api/*;
 # public endpoints unchanged, no names). v9.1.0: line 107 termini corrected (المحطة البرية ↔ حي 75 مسكن (عين أرنات));
 # v9.0.0: all ETUS Sétif lines (incl. 106C) + staff + names/phones + search

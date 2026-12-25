@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v13.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v14.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -149,6 +149,25 @@
  * recipientCount/warning. GET /api/comms/inbox?phoneCode= is the
  * worker poll (threads + ringing/active calls). This is near-live
  * push-to-talk through polling, NOT a phone call / WebRTC.
+ * New in v14: (1) registration fix — a heartbeat or sheet alone (no
+ * sheet/profile first) now auto-registers a comms-reachable worker
+ * profile from deviceCode + collector/driver/full-name fields, and
+ * recipients for papers/messages/calls resolve from registered
+ * workers = profiles UNION heartbeat devices UNION sheet senders, so
+ * communication works immediately after registration; queued
+ * line/bus/all items backfill on registration and wake the worker.
+ * (2) fast signaling: every comms event gets a monotonic seq and
+ * GET /api/comms/poll?role=worker|central&phoneId=..&since=<seq>
+ * &timeout=25 long-polls, returning immediately when a message,
+ * call-state (ringing/answered/rejected/left/ended/missed), voice
+ * chunk or paper event for that party arrives (chunk/voice audio is
+ * carried in the event, in-memory only). Old endpoints unchanged.
+ * (3) in-app update: GET /api/update?app=subsidiary|central,
+ * POST /api/update (secret, central) sets it, persisted; defaults
+ * subsidiary 41 / central 29 with empty apkUrl.
+ * (4) full-name compat: collectorFullName/driverFullName/fullName
+ * accepted on heartbeat/sheet/profile/staff, name+surname keep
+ * working, search matches the full name.
  */
 const http = require('http');
 const fs = require('fs');
@@ -162,7 +181,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '13.0.0';
+const VERSION = '14.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -190,6 +209,15 @@ const MAX_CALL_CHUNKS = 400;
 const CALL_RING_MS = 90 * 1000;
 const CALL_MAX_MS = 30 * 60 * 1000;
 const CHUNK_AUDIO_TTL_MS = 15 * 60 * 1000;
+// v14: full names, long-poll comms events, in-app update defaults.
+const MAX_FULL_NAME_CHARS = 160;
+const MAX_COMMS_EVENTS = 1000;
+const POLL_DEFAULT_TIMEOUT_S = 25;
+const POLL_MAX_TIMEOUT_S = 30;
+const UPDATE_DEFAULTS = {
+  subsidiary: { app: 'subsidiary', latestVersionCode: 41, versionName: '41', apkUrl: '', notes: '', mandatory: false },
+  central: { app: 'central', latestVersionCode: 29, versionName: '29', apkUrl: '', notes: '', mandatory: false },
+};
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
@@ -208,7 +236,7 @@ const LINE_REFS = new Set(LINES.map((l) => l.ref));
 const STAFF_ROLES = ['سائق', 'قابض'];
 
 // ---------- storage ----------
-let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {} };
+let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, commsSeq: 0, commsEvents: [] };
 
 function loadDb() {
   try {
@@ -227,19 +255,27 @@ function loadDb() {
       // Pre-v13 data.json has no threads/calls keys: default to {}.
       db.threads = (parsed.threads && typeof parsed.threads === 'object' && !Array.isArray(parsed.threads)) ? parsed.threads : {};
       db.calls = (parsed.calls && typeof parsed.calls === 'object' && !Array.isArray(parsed.calls)) ? parsed.calls : {};
+      // Pre-v14 data.json has no updates/commsSeq/commsEvents: default.
+      db.updates = (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) ? parsed.updates : {};
+      db.commsSeq = Number.isFinite(parsed.commsSeq) ? Math.max(0, Math.trunc(parsed.commsSeq)) : 0;
+      db.commsEvents = Array.isArray(parsed.commsEvents) ? parsed.commsEvents.slice(-MAX_COMMS_EVENTS) : [];
+      // Never reuse a seq after a restart, even if events were capped.
+      for (const ev of db.commsEvents) {
+        if (ev && Number.isFinite(ev.seq)) db.commsSeq = Math.max(db.commsSeq, ev.seq);
+      }
     }
   } catch (e) {
     if (e.code !== 'ENOENT') {
       console.error('Warning: could not read data file, starting empty:', e.message);
     }
-    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {} };
+    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, commsSeq: 0, commsEvents: [] };
   }
 }
 
 let writeChain = Promise.resolve();
 function saveDb() {
   // Serialize writes; each write is atomic (tmp file + rename).
-  const snapshot = JSON.stringify(db, null, 2);
+  const snapshot = JSON.stringify(db, (k, v) => (k === '_audio' ? undefined : v), 2);
   writeChain = writeChain.then(() => new Promise((resolve) => {
     const tmp = DATA_FILE + '.tmp.' + process.pid;
     fs.mkdir(path.dirname(DATA_FILE), { recursive: true }, (mkErr) => {
@@ -343,6 +379,22 @@ function firstCleanPhone(values) {
     if (cleaned != null) return cleaned;
   }
   return null;
+}
+
+// ---------- full-name compat (v14) ----------
+// Apps may send a single fullName (collectorFullName/driverFullName)
+// instead of separate name+surname. The full name is authoritative for
+// display/search; firstName/surname are derived by splitting only when
+// they were not sent separately (first token = firstName, rest =
+// surname), and name+surname keep working exactly as before.
+function cleanFullName(v) { return cleanShortText(v, MAX_FULL_NAME_CHARS); }
+function joinFullName(firstName, surname) {
+  return [firstName, surname].filter(Boolean).join(' ').trim();
+}
+function splitFullName(fullName) {
+  const tokens = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return { firstName: '', surname: '' };
+  return { firstName: tokens[0], surname: tokens.slice(1).join(' ') };
 }
 
 // ---------- driver bus-condition fields (v6) ----------
@@ -485,6 +537,8 @@ function staffView(record) {
     id: record.id,
     name: record.name || '',
     surname: record.surname || '',
+    fullName: cleanFullName(record.fullName)
+      || joinFullName(record.name || '', record.surname || ''),
     role: record.role,
     line: normalizeLine(record.line),
     bus: record.bus != null ? record.bus : null,
@@ -532,10 +586,15 @@ function normalizeProfileRole(v) {
 }
 function profileView(record) {
   const r = record || {};
+  const firstName = cleanShortText(r.firstName, MAX_NAME_CHARS) || '';
+  const surname = cleanShortText(r.surname, MAX_NAME_CHARS) || '';
   return {
     phoneCode: cleanPhoneCode(r.phoneCode),
-    firstName: cleanShortText(r.firstName, MAX_NAME_CHARS) || '',
-    surname: cleanShortText(r.surname, MAX_NAME_CHARS) || '',
+    firstName,
+    name: firstName,
+    surname,
+    fullName: cleanFullName(r.fullName) || joinFullName(firstName, surname),
+    commsReachable: true,
     phone: cleanShortText(r.phone, MAX_PHONE_CHARS) || '',
     role: normalizeProfileRole(r.role),
     line: isValidLine(r.line) ? normalizeLineRef(r.line) : '',
@@ -553,6 +612,9 @@ function deliveryView(d) {
     phoneCode: cleanPhoneCode(r.phoneCode),
     firstName: cleanShortText(r.firstName, MAX_NAME_CHARS) || '',
     surname: cleanShortText(r.surname, MAX_NAME_CHARS) || '',
+    fullName: cleanFullName(r.fullName) || joinFullName(
+      cleanShortText(r.firstName, MAX_NAME_CHARS) || '',
+      cleanShortText(r.surname, MAX_NAME_CHARS) || ''),
     status: ['sent', 'delivered', 'read', 'acknowledged'].includes(r.status)
       ? r.status : 'sent',
     deliveredAt: r.deliveredAt || null,
@@ -638,12 +700,19 @@ function backfillDeliveriesForProfile(profile) {
       phoneCode: pr.phoneCode,
       firstName: pr.firstName || '',
       surname: pr.surname || '',
+      fullName: pr.fullName || '',
       status: 'sent',
       deliveredAt: null,
       readAt: null,
       ackAt: null,
     });
     added++;
+    // v14: a queued paper reaching a just-registered worker wakes
+    // their long-poll immediately.
+    emitCommsEvent('document.created', 'worker', [pr.phoneCode], {
+      documentId: doc.id, title: doc.title || '', kind: doc.kind || 'document',
+      backfilled: true,
+    });
   }
   return added;
 }
@@ -767,12 +836,13 @@ function resolveTarget(body) {
     return { error: 'busNumber required for bus target' };
   }
   const target = { targetType, targetPhoneCode, line, busNumber };
-  const allProfiles = Object.values(db.profiles).map(profileView)
-    .filter((pr) => pr.phoneCode);
+  // v14: registered workers, not only explicit profiles — a worker
+  // known from a heartbeat/sheet is reachable right away.
+  const allProfiles = registeredWorkers();
   let recipients;
   if (targetType === 'worker') {
     const known = allProfiles.find((pr) => pr.phoneCode === targetPhoneCode);
-    recipients = [known || { phoneCode: targetPhoneCode, firstName: '', surname: '', line: '', busNumber: '', role: '' }];
+    recipients = [known || { phoneCode: targetPhoneCode, firstName: '', surname: '', fullName: '', line: '', busNumber: '', role: '' }];
   } else {
     recipients = allProfiles.filter((pr) => profileMatchesDocument(pr, target));
   }
@@ -795,6 +865,7 @@ function participantOf(pr) {
     phoneCode: pr.phoneCode,
     firstName: pr.firstName || '',
     surname: pr.surname || '',
+    fullName: pr.fullName || joinFullName(pr.firstName || '', pr.surname || ''),
     line: pr.line || '',
     busNumber: pr.busNumber || '',
     role: pr.role || '',
@@ -815,7 +886,8 @@ function cleanDurationMs(v) {
 // One thread message from a payload: text XOR voice note.
 function messageFromBody(body, senderRole, senderPhoneCode, senderName) {
   const text = normalizeSheetText(body.text, MAX_MSG_TEXT_CHARS, true);
-  const audio = cleanAudio(body.audioBase64, MAX_VOICE_B64_CHARS);
+  const audio = cleanAudio(
+    body.audioBase64 || body.audio || body.voiceBase64, MAX_VOICE_B64_CHARS);
   if (!text && !audio) return null;
   return {
     id: generateId(),
@@ -825,7 +897,7 @@ function messageFromBody(body, senderRole, senderPhoneCode, senderName) {
     kind: audio ? 'voice' : 'text',
     text: audio ? '' : text,
     audioBase64: audio,
-    mime: audio ? 'audio/mp4' : '',
+    mime: audio ? cleanMime(body.mime) : '',
     durationMs: audio ? cleanDurationMs(body.durationMs) : 0,
     createdAt: nowIso(),
     deliveredTo: [],
@@ -956,6 +1028,9 @@ function cleanupComms() {
       call.endedAt = nowIso();
       call.endReason = 'no-answer';
       changed = true;
+      emitCommsEvent('call.missed', 'both',
+        callParticipants(call).map((pt) => pt.phoneCode),
+        { callId: call.id, status: call.status, endReason: call.endReason, call: callView(call) });
     }
     if (call.status === 'active') {
       const answered = Date.parse(call.answeredAt || '') || created;
@@ -964,6 +1039,9 @@ function cleanupComms() {
         call.endedAt = nowIso();
         call.endReason = 'max-duration';
         changed = true;
+        emitCommsEvent('call.ended', 'both',
+          callParticipants(call).map((pt) => pt.phoneCode),
+          { callId: call.id, status: call.status, endReason: call.endReason, call: callView(call) });
       }
     }
     if (Array.isArray(call.chunks)) {
@@ -1023,6 +1101,9 @@ function backfillCommsForProfile(profile) {
     if (!profileMatchesDocument(pr, thread)) continue;
     thread.participants.push(participantOf(pr));
     added++;
+    emitCommsEvent('thread.created', 'worker', [pr.phoneCode], {
+      threadId: thread.id, backfilled: true, thread: threadView(thread),
+    });
   }
   cleanupComms();
   for (const call of Object.values(db.calls)) {
@@ -1033,6 +1114,9 @@ function backfillCommsForProfile(profile) {
     if (!profileMatchesDocument(pr, call)) continue;
     call.participants.push({ ...participantOf(pr), state: 'ringing', answeredAt: null });
     added++;
+    emitCommsEvent('call.ringing', 'worker', [pr.phoneCode], {
+      callId: call.id, status: call.status, backfilled: true, call: callView(call),
+    });
   }
   return added;
 }
@@ -1079,43 +1163,99 @@ function recipientWarning(count, what) {
     : null;
 }
 
-// Heartbeat/sheet -> profile: the subsidiary sends deviceCode (its
-// phoneCode) plus its own worker name fields. Upsert the profile from
-// non-empty fields only, so a wiped server re-learns the worker from
-// ordinary traffic and line/bus stay current. A heartbeat with no
-// worker name at all only refreshes lastSeen of a known profile.
+// Heartbeat/sheet -> profile (v14 registration fix): ANY heartbeat or
+// sheet carrying a deviceCode/phoneCode auto-registers a
+// comms-reachable worker — no sheet and no explicit profile first.
+// Name sources, in order: worker*/profile* fields, fullName /
+// collectorFullName / driverFullName, then the ordinary
+// collectorName/driverName (+surname) heartbeat fields. Role defaults
+// to collector (the subsidiary user); an explicit workerRole/role or
+// driver-only name fields make it a driver. Even a nameless heartbeat
+// creates the profile stub with its line/bus, so line/bus/all papers,
+// messages and calls resolve to this phone immediately, and queued
+// items backfill onto it. Re-registration scans (migrate/backfill)
+// only run when something actually changed, keeping heartbeats cheap.
 function upsertProfileFromTraffic(body, line, busNumber, lastSeen) {
-  const code = cleanPhoneCode(body.phoneCode || body.deviceCode
-    || body.workerPhoneCode);
+  const b = body || {};
+  const code = cleanPhoneCode(b.phoneCode || b.deviceCode
+    || b.workerPhoneCode || b.phoneId);
   if (!code) return null;
-  const firstName = firstCleanText(
-    [body.workerFirstName, body.profileFirstName], MAX_NAME_CHARS);
-  const surname = firstCleanText(
-    [body.workerSurname, body.profileSurname], MAX_NAME_CHARS);
   const existing = db.profiles[code] ? profileView(db.profiles[code]) : null;
-  if (!existing && !firstName && !surname) return null;
-  const role = normalizeProfileRole(body.workerRole || body.profileRole)
-    || (existing ? existing.role : '');
+  const explicitRole = normalizeProfileRole(
+    b.workerRole || b.profileRole || b.role);
+  const collectorFull = cleanFullName(b.collectorFullName);
+  const driverFull = cleanFullName(b.driverFullName);
+  const genericFull = cleanFullName(
+    b.workerFullName || b.profileFullName || b.fullName);
+  let role = explicitRole || (existing ? existing.role : '');
+  if (!role) {
+    const hasCollector = !!(collectorFull || genericFull
+      || firstCleanText([b.collectorFirstName, b.collectorName, b.collector,
+        b.workerFirstName, b.profileFirstName, b.firstName], MAX_NAME_CHARS));
+    const hasDriver = !!(driverFull
+      || firstCleanText([b.driverFirstName, b.driverName, b.driver],
+        MAX_NAME_CHARS));
+    role = (!hasCollector && hasDriver) ? 'driver' : 'collector';
+  }
+  const firstSources = role === 'driver'
+    ? [b.workerFirstName, b.profileFirstName, b.firstName, b.name,
+       b.driverFirstName, b.driverName, b.driver]
+    : [b.workerFirstName, b.profileFirstName, b.firstName, b.name,
+       b.collectorFirstName, b.collectorName, b.collector];
+  const surnameSources = role === 'driver'
+    ? [b.workerSurname, b.profileSurname, b.surname, b.lastName, b.driverSurname]
+    : [b.workerSurname, b.profileSurname, b.surname, b.lastName, b.collectorSurname];
+  let firstName = firstCleanText(firstSources, MAX_NAME_CHARS);
+  let surname = firstCleanText(surnameSources, MAX_NAME_CHARS);
+  let fullName = genericFull
+    || (role === 'driver' ? driverFull : collectorFull)
+    || joinFullName(firstName || '', surname || '');
+  if (!firstName && fullName) {
+    const split = splitFullName(fullName);
+    firstName = split.firstName;
+    if (!surname) surname = split.surname;
+  }
+  if (!fullName && existing) fullName = existing.fullName;
   const phone = firstCleanText(
-    [body.workerPhone, body.profilePhone], MAX_PHONE_CHARS);
+    [b.workerPhone, b.profilePhone, b.phone,
+     role === 'driver' ? b.driverPhone : b.collectorPhone], MAX_PHONE_CHARS);
+  const device = db.devices[code] ? busView(db.devices[code]) : null;
   const profile = {
     phoneCode: code,
     firstName: firstName || (existing ? existing.firstName : ''),
     surname: surname || (existing ? existing.surname : ''),
+    fullName: fullName || '',
     phone: phone || (existing ? existing.phone : ''),
     role,
     line: isValidLine(line) ? normalizeLineRef(line)
-      : (existing ? existing.line : ''),
-    busNumber: cleanShortText(busNumber, MAX_BUS_NUMBER_CHARS)
-      || (existing ? existing.busNumber : ''),
-    photo: existing ? existing.photo : '',
+      : (isValidLine(b.line) ? normalizeLineRef(b.line)
+        : (existing && existing.line ? existing.line
+          : (device ? device.line : ''))),
+    busNumber: cleanShortText(busNumber || b.busNumber || b.bus,
+        MAX_BUS_NUMBER_CHARS)
+      || (existing ? existing.busNumber : '')
+      || (device ? (device.busNumber || '') : ''),
+    photo: (typeof b.photo === 'string' && b.photo.trim()
+        && b.photo.length <= MAX_PROFILE_PHOTO_CHARS)
+      ? b.photo.trim() : (existing ? existing.photo : ''),
     updatedAt: existing ? existing.updatedAt : lastSeen,
     lastSeen,
   };
+  const changed = !existing
+    || ['firstName', 'surname', 'fullName', 'phone', 'role', 'line',
+        'busNumber', 'photo'].some((k) => profile[k] !== existing[k]);
   db.profiles[code] = profile;
-  migrateStaleProfiles(profile);
-  backfillDeliveriesForProfile(profile);
-  backfillCommsForProfile(profile);
+  if (!existing) {
+    emitCommsEvent('profile.registered', 'central', [code], {
+      phoneCode: code, fullName: profile.fullName, role: profile.role,
+      line: profile.line, busNumber: profile.busNumber,
+    });
+  }
+  if (changed) {
+    migrateStaleProfiles(profile);
+    backfillDeliveriesForProfile(profile);
+    backfillCommsForProfile(profile);
+  }
   return profile;
 }
 function touchProfilesFromHeartbeat(body, device) {
@@ -1136,6 +1276,211 @@ function touchProfilesFromHeartbeat(body, device) {
   }
 }
 
+// ---------- registered workers (v14) ----------
+// Every comms-reachable worker: explicit profiles UNION heartbeat
+// devices UNION sheet senders, deduped by phoneCode/deviceCode with
+// profile fields winning and missing fields filled from the fresher
+// traffic. This is the recipient source for papers/messages/calls —
+// never sheets alone, and never only explicit profiles (pre-v14 data
+// or a wiped server may hold only heartbeats/sheets).
+function registeredWorkers() {
+  const byCode = new Map();
+  const fill = (code, fields) => {
+    if (!code) return;
+    const cur = byCode.get(code) || {
+      phoneCode: code, firstName: '', name: '', surname: '', fullName: '',
+      phone: '', role: '', line: '', busNumber: '', photo: '',
+      commsReachable: true, updatedAt: null, lastSeen: null,
+    };
+    for (const [k, v] of Object.entries(fields)) {
+      if (v != null && v !== '' && (cur[k] == null || cur[k] === '')) cur[k] = v;
+    }
+    byCode.set(code, cur);
+  };
+  for (const record of Object.values(db.profiles)) {
+    const pr = profileView(record);
+    if (pr.phoneCode) fill(pr.phoneCode, pr);
+  }
+  for (const device of sortedDevices()) {
+    const bus = busView(device);
+    const code = cleanPhoneCode(bus.deviceCode);
+    if (!code) continue;
+    fill(code, {
+      firstName: bus.collectorName || '', name: bus.collectorName || '',
+      surname: bus.collectorSurname || '',
+      fullName: bus.collectorFullName || '',
+      phone: bus.collectorPhone || '', role: 'collector',
+      line: bus.line || '', busNumber: bus.busNumber || '',
+      lastSeen: bus.lastSeen || null,
+    });
+  }
+  const sheets = Object.values(db.sheets).sort((a, b) =>
+    String(b.receivedAt || '').localeCompare(String(a.receivedAt || '')));
+  for (const record of sheets) {
+    const code = cleanPhoneCode(record.deviceCode);
+    if (!code) continue;
+    const sh = record.sheet || {};
+    const fullName = cleanFullName(record.collectorFullName
+      || sh.collectorFullName || record.fullName || sh.fullName)
+      || cleanFullName(sh.collector || record.collectorName) || '';
+    fill(code, {
+      firstName: fullName, name: fullName, fullName,
+      phone: record.collectorPhone || sh.collectorPhone || '',
+      role: 'collector', line: sheetLine(record),
+      busNumber: cleanShortText(record.bus, MAX_BUS_NUMBER_CHARS) || '',
+      lastSeen: record.receivedAt || null,
+    });
+  }
+  return [...byCode.values()];
+}
+function registeredWorker(code) {
+  const clean = cleanPhoneCode(code);
+  if (!clean) return null;
+  return registeredWorkers().find((w) => w.phoneCode === clean) || null;
+}
+// Make sure this phoneCode is a stored, comms-reachable profile
+// (created from heartbeat/sheet knowledge, or as a stub when the
+// worker polls/registers before anything else). Queued line/bus/all
+// and worker-target items backfill onto it. Returns {profile, created}.
+function ensureWorkerRegistered(code, lastSeen) {
+  const clean = cleanPhoneCode(code);
+  if (!clean) return { profile: null, created: false };
+  const now = lastSeen || nowIso();
+  if (db.profiles[clean]) {
+    const pr = profileView(db.profiles[clean]);
+    // Fill a missing line/bus from the heartbeat device so queued
+    // line/bus items can reach a profile registered without them.
+    const known = registeredWorker(clean);
+    let changed = false;
+    if (known) {
+      for (const k of ['firstName', 'surname', 'fullName', 'phone',
+                       'role', 'line', 'busNumber']) {
+        if (!pr[k] && known[k]) { pr[k] = known[k]; changed = true; }
+      }
+    }
+    pr.lastSeen = now;
+    db.profiles[clean] = pr;
+    if (changed) {
+      backfillDeliveriesForProfile(pr);
+      backfillCommsForProfile(pr);
+    }
+    return { profile: pr, created: false, changed };
+  }
+  const known = registeredWorker(clean);
+  const profile = {
+    phoneCode: clean,
+    firstName: known ? known.firstName : '',
+    surname: known ? known.surname : '',
+    fullName: known ? known.fullName : '',
+    phone: known ? known.phone : '',
+    role: known ? known.role : '',
+    line: known ? known.line : '',
+    busNumber: known ? known.busNumber : '',
+    photo: '',
+    updatedAt: now,
+    lastSeen: now,
+  };
+  db.profiles[clean] = profile;
+  emitCommsEvent('profile.registered', 'central', [clean], {
+    phoneCode: clean, fullName: profile.fullName, role: profile.role,
+    line: profile.line, busNumber: profile.busNumber,
+  });
+  migrateStaleProfiles(profile);
+  backfillDeliveriesForProfile(profile);
+  backfillCommsForProfile(profile);
+  return { profile, created: true, changed: true };
+}
+
+// ---------- comms events + long-poll (v14) ----------
+// Every message/call-state/chunk/paper event gets a monotonic seq
+// (persisted, never reused across restarts) and wakes matching
+// long-poll waiters synchronously — before the triggering request
+// even finishes saving — so signaling latency is one round trip.
+// Voice/chunk audio rides in the event as _audio (in-memory only,
+// stripped from data.json; after a restart clients fetch the
+// thread/call as before). Events are capped; a client whose cursor
+// fell behind the cap still gets the newest events and should
+// re-sync from /api/comms/inbox.
+const commsWaiters = new Set();
+function cleanMime(v) {
+  const m = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return /^audio\/[a-z0-9.+-]{1,30}$/.test(m) ? m : 'audio/mp4';
+}
+function emitCommsEvent(type, audience, phoneCodes, data) {
+  db.commsSeq = (db.commsSeq || 0) + 1;
+  const ev = {
+    seq: db.commsSeq,
+    type,
+    at: nowIso(),
+    audience, // 'worker' | 'central' | 'both'
+    phoneCodes: [...new Set((phoneCodes || []).map(cleanPhoneCode).filter(Boolean))],
+    ...(data || {}),
+  };
+  if (!Array.isArray(db.commsEvents)) db.commsEvents = [];
+  db.commsEvents.push(ev);
+  if (db.commsEvents.length > MAX_COMMS_EVENTS) {
+    db.commsEvents = db.commsEvents.slice(-MAX_COMMS_EVENTS);
+  }
+  for (const waiter of [...commsWaiters]) {
+    if (eventMatchesParty(ev, waiter.role, waiter.phoneCode)) waiter.wake();
+  }
+  return ev;
+}
+function eventMatchesParty(ev, role, phoneCode) {
+  if (role === 'central') {
+    return ev.audience === 'central' || ev.audience === 'both';
+  }
+  return (ev.audience === 'worker' || ev.audience === 'both')
+    && Array.isArray(ev.phoneCodes) && ev.phoneCodes.includes(phoneCode);
+}
+function commsEventsSince(role, phoneCode, since) {
+  return (db.commsEvents || [])
+    .filter((ev) => ev.seq > since && eventMatchesParty(ev, role, phoneCode));
+}
+function commsEventView(ev) {
+  const { _audio, audience, phoneCodes, ...rest } = ev;
+  return { ...rest, audioBase64: _audio || '' };
+}
+// Resolve when a matching event exists, the timeout passes, or the
+// client disconnects. timeoutMs 0 = answer immediately.
+function waitForCommsEvents(req, role, phoneCode, since, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const waiter = { role, phoneCode, wake: null };
+    const finish = (timedOut) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      commsWaiters.delete(waiter);
+      resolve({ events: commsEventsSince(role, phoneCode, since), timedOut });
+    };
+    waiter.wake = () => finish(false);
+    const timer = setTimeout(() => finish(true), timeoutMs);
+    if (timer.unref) timer.unref();
+    commsWaiters.add(waiter);
+    req.on('close', () => finish(true));
+    // An event may have landed between the caller's check and here.
+    if (commsEventsSince(role, phoneCode, since).length) finish(false);
+  });
+}
+
+// ---------- in-app update (v14) ----------
+function updateView(app) {
+  const stored = (db.updates && db.updates[app]) || {};
+  const d = UPDATE_DEFAULTS[app];
+  const code = parseInt(stored.latestVersionCode, 10);
+  return {
+    app,
+    latestVersionCode: Number.isFinite(code) && code > 0
+      ? code : d.latestVersionCode,
+    versionName: typeof stored.versionName === 'string' && stored.versionName
+      ? stored.versionName : d.versionName,
+    apkUrl: typeof stored.apkUrl === 'string' ? stored.apkUrl : d.apkUrl,
+    notes: typeof stored.notes === 'string' ? stored.notes : d.notes,
+    mandatory: stored.mandatory === true,
+  };
+}
+
 function sortedDevices() {
   return Object.values(db.devices)
     .sort((a, b) => String(b.lastSeen || '').localeCompare(String(a.lastSeen || '')));
@@ -1147,8 +1492,14 @@ function sortedDevices() {
 // legacy collector/driver/bus fields; legacy aliases stay in sync.
 function busView(device) {
   const d = device || {};
-  const collectorName = firstCleanText([d.collectorName, d.collector], MAX_NAME_CHARS);
-  const driverName = firstCleanText([d.driverName, d.driver], MAX_NAME_CHARS);
+  const collectorSurname = firstCleanText([d.collectorSurname], MAX_NAME_CHARS);
+  const driverSurname = firstCleanText([d.driverSurname], MAX_NAME_CHARS);
+  const collectorFullName = cleanFullName(d.collectorFullName || d.fullName);
+  const driverFullName = cleanFullName(d.driverFullName);
+  const collectorName = firstCleanText([d.collectorName, d.collector], MAX_NAME_CHARS)
+    || collectorFullName;
+  const driverName = firstCleanText([d.driverName, d.driver], MAX_NAME_CHARS)
+    || driverFullName;
   const busNumber = firstCleanText([d.busNumber, d.bus], MAX_BUS_NUMBER_CHARS);
   const collectorPhone = firstCleanPhone(
     [d.collectorPhone, d.collectorTel, d.collectorPhoneNumber]);
@@ -1160,8 +1511,16 @@ function busView(device) {
     busNumber,
     collector: collectorName,
     collectorName,
+    collectorSurname: collectorSurname || '',
+    collectorFullName: collectorFullName
+      || joinFullName(collectorName || '', collectorSurname || ''),
     driver: driverName,
     driverName,
+    driverSurname: driverSurname || '',
+    driverFullName: driverFullName
+      || joinFullName(driverName || '', driverSurname || ''),
+    fullName: collectorFullName
+      || joinFullName(collectorName || '', collectorSurname || ''),
     collectorPhone,
     driverPhone,
     busCondition: normalizeBusCondition(d.busCondition),
@@ -1634,8 +1993,18 @@ function sheetSummary(record) {
     updatedAt: s.updatedAt || null,
     date: s.date || null,
     period: s.period || null,
-    collector: s.collector || null,
-    driver: s.driver || null,
+    collector: s.collector || record.collectorName || null,
+    driver: s.driver || record.driverName || null,
+    collectorName: record.collectorName || s.collectorName || s.collector || '',
+    driverName: record.driverName || s.driverName || s.driver || '',
+    collectorFullName: cleanFullName(record.collectorFullName
+      || s.collectorFullName || record.fullName || s.fullName)
+      || cleanFullName(s.collector || record.collectorName) || '',
+    driverFullName: cleanFullName(record.driverFullName || s.driverFullName)
+      || cleanFullName(s.driver || record.driverName) || '',
+    fullName: cleanFullName(record.fullName || s.fullName
+      || record.collectorFullName || s.collectorFullName)
+      || cleanFullName(s.collector || record.collectorName) || '',
     collectorPhone: record.collectorPhone || s.collectorPhone || '',
     driverPhone: record.driverPhone || s.driverPhone || '', 
     bundleSerials: normalizeBundleSerials(s.bundleSerials),
@@ -1645,7 +2014,17 @@ function sheetSummary(record) {
     bundles: Array.isArray(s.bundles) ? s.bundles : [],
     trips101: Array.isArray(s.trips101) ? s.trips101 : [],
     tripsStation: Array.isArray(s.tripsStation) ? s.tripsStation : [],
-    sheet: { ...s, ...reste, ...v7, ...condition },
+    sheet: {
+      ...s, ...reste, ...v7, ...condition,
+      collectorFullName: cleanFullName(record.collectorFullName
+        || s.collectorFullName || record.fullName || s.fullName)
+        || cleanFullName(s.collector || record.collectorName) || '',
+      driverFullName: cleanFullName(record.driverFullName || s.driverFullName)
+        || cleanFullName(s.driver || record.driverName) || '',
+      fullName: cleanFullName(record.fullName || s.fullName
+        || record.collectorFullName || s.collectorFullName)
+        || cleanFullName(s.collector || record.collectorName) || '',
+    },
   };
 }
 
@@ -1723,10 +2102,29 @@ const server = http.createServer(async (req, res) => {
         const previous = busView(db.devices[body.deviceCode] || {});
         // v3 names, legacy aliases accepted; missing/empty keeps previous
         // (v14 subsidiary sends none of these and must not blank them).
+        // v14 full-name compat: collectorFullName/driverFullName/
+        // fullName and separate surnames; name+surname keep working.
+        const collectorSurname = firstCleanText(
+          [body.collectorSurname], MAX_NAME_CHARS) || previous.collectorSurname;
+        const driverSurname = firstCleanText(
+          [body.driverSurname], MAX_NAME_CHARS) || previous.driverSurname;
+        const collectorFullName = cleanFullName(body.collectorFullName)
+          || cleanFullName(body.fullName)
+          || joinFullName(
+            firstCleanText([body.collectorName, body.collector], MAX_NAME_CHARS) || '',
+            collectorSurname || '')
+          || previous.collectorFullName;
+        const driverFullName = cleanFullName(body.driverFullName)
+          || joinFullName(
+            firstCleanText([body.driverName, body.driver], MAX_NAME_CHARS) || '',
+            driverSurname || '')
+          || previous.driverFullName;
         const collectorName = firstCleanText(
-          [body.collectorName, body.collector], MAX_NAME_CHARS) || previous.collectorName;
+          [body.collectorName, body.collector], MAX_NAME_CHARS)
+          || collectorFullName || previous.collectorName;
         const driverName = firstCleanText(
-          [body.driverName, body.driver], MAX_NAME_CHARS) || previous.driverName;
+          [body.driverName, body.driver], MAX_NAME_CHARS)
+          || driverFullName || previous.driverName;
         const busNumber = firstCleanText(
           [body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS) || previous.busNumber;
         // v4 phones; aliases accepted; missing/empty/invalid keeps previous.
@@ -1755,8 +2153,13 @@ const server = http.createServer(async (req, res) => {
             : (previous.line || '101'),
           collector: collectorName,
           collectorName,
+          collectorSurname: collectorSurname || '',
+          collectorFullName: collectorFullName || '',
           driver: driverName,
           driverName,
+          driverSurname: driverSurname || '',
+          driverFullName: driverFullName || '',
+          fullName: collectorFullName || '',
           collectorPhone,
           driverPhone,
           busCondition,
@@ -1772,10 +2175,17 @@ const server = http.createServer(async (req, res) => {
           lastSeen: nowIso(),
         };
         db.devices[device.deviceCode] = device;
-        // v10: a matching worker profile follows the heartbeat.
+        // v14: the heartbeat itself registers the worker as
+        // comms-reachable (no sheet/profile needed first).
         touchProfilesFromHeartbeat(body, device);
         await saveDb();
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, {
+          ok: true,
+          profileRegistered: !!db.profiles[cleanPhoneCode(device.deviceCode)],
+          phoneCode: cleanPhoneCode(device.deviceCode),
+          commsSeq: db.commsSeq || 0,
+          serverVersion: VERSION,
+        });
       }
 
 
@@ -1784,10 +2194,12 @@ const server = http.createServer(async (req, res) => {
       // included — so an old/partial payload never erases a profile.
       if (method === 'POST' && pathname === '/api/profile') {
         const body = await readBody(req);
-        const phoneCode = cleanPhoneCode(body.phoneCode);
+        const phoneCode = cleanPhoneCode(body.phoneCode || body.phoneId
+          || body.deviceCode || body.workerPhoneCode);
         if (!phoneCode) {
           return sendJson(res, 400, { error: 'phoneCode required' });
         }
+        const hadProfile = !!db.profiles[phoneCode];
         const existing = profileView(db.profiles[phoneCode] || { phoneCode });
         let role = existing.role;
         if (body.role != null && String(body.role).trim() !== '') {
@@ -1814,19 +2226,50 @@ const server = http.createServer(async (req, res) => {
           photo = body.photo.trim();
         }
         const now = nowIso();
+        // v14: fullName (or name) alone registers fine; firstName/
+        // surname derive from it only when not sent separately.
+        const sentFullName = cleanFullName(body.fullName)
+          || cleanFullName(body.collectorFullName)
+          || cleanFullName(body.driverFullName);
+        let firstName = firstCleanText(
+          [body.firstName, body.name], MAX_NAME_CHARS);
+        let surname = firstCleanText(
+          [body.surname, body.lastName], MAX_NAME_CHARS);
+        if (sentFullName && !firstName) {
+          const split = splitFullName(sentFullName);
+          firstName = split.firstName;
+          if (!surname) surname = split.surname;
+        }
+        // Fill a missing line/bus from this phone's heartbeat device,
+        // so queued line/bus items reach it right after registering.
+        const knownDevice = db.devices[phoneCode]
+          ? busView(db.devices[phoneCode]) : null;
         const profile = {
           phoneCode,
-          firstName: cleanShortText(body.firstName, MAX_NAME_CHARS) || existing.firstName,
-          surname: cleanShortText(body.surname, MAX_NAME_CHARS) || existing.surname,
+          firstName: firstName || existing.firstName,
+          surname: surname || existing.surname,
+          fullName: sentFullName
+            || joinFullName(firstName || existing.firstName,
+                            surname || existing.surname)
+            || existing.fullName,
           phone: cleanShortText(body.phone, MAX_PHONE_CHARS) || existing.phone,
           role,
-          line,
-          busNumber: cleanShortText(body.busNumber, MAX_BUS_NUMBER_CHARS) || existing.busNumber,
+          line: line || (knownDevice ? knownDevice.line : ''),
+          busNumber: firstCleanText([body.busNumber, body.bus],
+              MAX_BUS_NUMBER_CHARS)
+            || existing.busNumber
+            || (knownDevice ? (knownDevice.busNumber || '') : ''),
           photo,
           updatedAt: now,
           lastSeen: now,
         };
         db.profiles[phoneCode] = profile;
+        if (!hadProfile) {
+          emitCommsEvent('profile.registered', 'central', [phoneCode], {
+            phoneCode, fullName: profile.fullName, role: profile.role,
+            line: profile.line, busNumber: profile.busNumber,
+          });
+        }
         // v12.1: follow the worker across a regenerated phoneCode and
         // deliver papers sent before this profile (re)registered.
         const migrated = migrateStaleProfiles(profile);
@@ -1835,6 +2278,7 @@ const server = http.createServer(async (req, res) => {
         await saveDb();
         return sendJson(res, 200, {
           ok: true, profile: profileView(profile),
+          commsReachable: true, commsSeq: db.commsSeq || 0,
           migratedDeliveries: migrated, backfilledDocuments: backfilled,
           serverVersion: VERSION,
         });
@@ -1847,13 +2291,15 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && pathname === '/api/profiles') {
         const q = (url.searchParams.get('q') || '').trim();
         const queryNorm = normalizeArabicName(q);
-        let profiles = Object.values(db.profiles).map(profileView)
-          .filter((pr) => pr.phoneCode);
+        // v14: every registered worker (profile, heartbeat or sheet),
+        // so central can message/call them immediately.
+        let profiles = registeredWorkers();
         if (queryNorm) {
           const tokens = queryNorm.split(' ').filter(Boolean);
           profiles = profiles.filter((pr) => {
             if (matchesNameQuery(queryNorm,
-              (pr.firstName + ' ' + pr.surname).trim(), pr.phone)) return true;
+              pr.fullName
+                || (pr.firstName + ' ' + pr.surname).trim(), pr.phone)) return true;
             const hay = normalizeArabicName(
               [pr.phoneCode, pr.line, pr.busNumber, pr.role, pr.phone].join(' '));
             return tokens.every((t) => hay.indexOf(t) !== -1);
@@ -1892,13 +2338,12 @@ const server = http.createServer(async (req, res) => {
         if (targetType === 'bus' && !busNumber) {
           return sendJson(res, 400, { error: 'busNumber required for bus target' });
         }
-        const allProfiles = Object.values(db.profiles).map(profileView)
-          .filter((pr) => pr.phoneCode);
+        const allProfiles = registeredWorkers();
         let recipients;
         if (targetType === 'worker') {
           // That phoneCode even if no profile exists yet (names blank).
           const known = allProfiles.find((pr) => pr.phoneCode === targetPhoneCode);
-          recipients = [known || { phoneCode: targetPhoneCode, firstName: '', surname: '' }];
+          recipients = [known || { phoneCode: targetPhoneCode, firstName: '', surname: '', fullName: '' }];
         } else if (targetType === 'line') {
           recipients = allProfiles.filter((pr) => pr.line === line);
         } else if (targetType === 'bus') {
@@ -1916,6 +2361,7 @@ const server = http.createServer(async (req, res) => {
             phoneCode: pr.phoneCode,
             firstName: pr.firstName || '',
             surname: pr.surname || '',
+            fullName: pr.fullName || '',
             status: 'sent',
             deliveredAt: null,
             readAt: null,
@@ -1939,6 +2385,11 @@ const server = http.createServer(async (req, res) => {
           _seq: seq,
         };
         db.documents[document.id] = document;
+        emitCommsEvent('document.created', 'worker',
+          deliveries.map((d) => d.phoneCode), {
+            documentId: document.id, title: document.title,
+            kind: document.kind,
+          });
         await saveDb();
         // v12.1: never a silent 0. The document is kept and will be
         // delivered when a matching profile registers (backfill), but
@@ -1952,6 +2403,7 @@ const server = http.createServer(async (req, res) => {
               + 'the paper is stored and will arrive when the worker '
               + 'profile registers from the subsidiary app'
             : null,
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -1971,11 +2423,12 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'phoneCode required' });
         }
         const now = nowIso();
-        // v12.1: papers sent before this profile registered (or to
-        // its line/bus/all) join the inbox now, not never.
-        const myProfile = db.profiles[phoneCode] || null;
-        let changed = myProfile
-          ? backfillDeliveriesForProfile(myProfile) > 0 : false;
+        // v14: fetching the inbox registers the worker if needed, so
+        // queued papers (worker/line/bus/all) join now, not never.
+        const ensured = ensureWorkerRegistered(phoneCode, now);
+        const myProfile = ensured.profile;
+        let changed = !!ensured.changed
+          || (myProfile ? backfillDeliveriesForProfile(myProfile) > 0 : false);
         const documents = [];
         for (const record of sortedDocuments()) {
           const deliveries = Array.isArray(record.deliveries)
@@ -1997,6 +2450,8 @@ const server = http.createServer(async (req, res) => {
           documents,
           phoneCode,
           profileRegistered: !!myProfile,
+          commsReachable: !!myProfile,
+          commsSeq: db.commsSeq || 0,
           profile: myProfile ? profileView(myProfile) : null,
           serverVersion: VERSION,
         });
@@ -2037,10 +2492,163 @@ const server = http.createServer(async (req, res) => {
           if (!mine.ackAt) mine.ackAt = now;
           mine.status = 'acknowledged';
         }
+        emitCommsEvent('document.ack', 'central', [phoneCode], {
+          documentId: record.id, phoneCode, action,
+          status: mine.status,
+        });
         await saveDb();
-        return sendJson(res, 200, { ok: true, document: documentView(record) });
+        return sendJson(res, 200, {
+          ok: true, document: documentView(record),
+          commsSeq: db.commsSeq || 0,
+        });
       }
 
+
+      // ---------- in-app update (v14) ----------
+      // GET /api/update?app=subsidiary|central
+      //   -> {app, latestVersionCode, versionName, apkUrl, notes,
+      //       mandatory, serverVersion}
+      // No app param -> {updates:{subsidiary:{...},central:{...}}}.
+      // Defaults: subsidiary 41, central 29, apkUrl '' (no update
+      // offered until central sets a real APK link).
+      if (method === 'GET' && pathname === '/api/update') {
+        const app = (url.searchParams.get('app') || '').trim().toLowerCase();
+        if (!app) {
+          return sendJson(res, 200, {
+            updates: {
+              subsidiary: updateView('subsidiary'),
+              central: updateView('central'),
+            },
+            serverVersion: VERSION,
+          }, { 'Cache-Control': 'no-store' });
+        }
+        if (!UPDATE_DEFAULTS[app]) {
+          return sendJson(res, 400, { error: 'app must be subsidiary or central' });
+        }
+        return sendJson(res, 200,
+          { ...updateView(app), serverVersion: VERSION },
+          { 'Cache-Control': 'no-store' });
+      }
+      // POST /api/update (secret; from central — a worker payload is
+      // rejected) {app, latestVersionCode, versionName, apkUrl,
+      // notes, mandatory}. Partial: absent fields keep their values;
+      // apkUrl '' clears the offered update. Persisted in the store.
+      if (method === 'POST' && pathname === '/api/update') {
+        const body = await readBody(req);
+        const actorRole = typeof body.actorRole === 'string'
+          ? body.actorRole.trim().toLowerCase() : '';
+        if (actorRole === 'worker' || cleanPhoneCode(body.phoneCode)) {
+          return sendJson(res, 403, {
+            error: 'only the central sets the app update',
+          });
+        }
+        const app = typeof body.app === 'string'
+          ? body.app.trim().toLowerCase() : '';
+        if (!UPDATE_DEFAULTS[app]) {
+          return sendJson(res, 400, { error: 'app must be subsidiary or central' });
+        }
+        const next = { ...updateView(app) };
+        const codeRaw = body.latestVersionCode != null
+          ? body.latestVersionCode : body.versionCode;
+        if (codeRaw != null && String(codeRaw).trim() !== '') {
+          const code = Number(codeRaw);
+          if (!Number.isInteger(code) || code <= 0 || code > 1000000) {
+            return sendJson(res, 400, {
+              error: 'latestVersionCode must be a positive integer',
+            });
+          }
+          next.latestVersionCode = code;
+        }
+        if (body.versionName != null) {
+          next.versionName = normalizeSheetText(body.versionName, 40, false);
+        }
+        const apkRaw = body.apkUrl != null ? body.apkUrl
+          : (body.url != null ? body.url : body.downloadUrl);
+        if (apkRaw != null) {
+          const apkUrl = String(apkRaw).trim().slice(0, 2000);
+          if (apkUrl && !/^https?:\/\/[^\s]+$/i.test(apkUrl)) {
+            return sendJson(res, 400, { error: 'apkUrl must be an http(s) URL or empty' });
+          }
+          next.apkUrl = apkUrl;
+        }
+        if (body.notes != null) {
+          next.notes = normalizeSheetText(body.notes, 2000, true);
+        }
+        if (body.mandatory != null) next.mandatory = body.mandatory === true;
+        if (!db.updates || typeof db.updates !== 'object') db.updates = {};
+        db.updates[app] = next;
+        await saveDb();
+        return sendJson(res, 200, {
+          ok: true, ...next, update: next, serverVersion: VERSION,
+        });
+      }
+
+      // ---------- fast comms long-poll (v14) ----------
+      // GET /api/comms/poll?role=worker&phoneId=<phoneCode>&since=<seq>
+      //                     &timeout=25
+      // GET /api/comms/poll?role=central&since=<seq>&timeout=25
+      // phoneCode/deviceCode are accepted aliases for phoneId.
+      // Returns immediately when a message / call-state / voice-chunk
+      // / paper event for this party exists with seq > since,
+      // otherwise holds the request up to timeout seconds (default
+      // 25, max 30, 0 = immediate). Response: {ok, role, phoneCode,
+      // seq (new cursor), since, events:[{seq,type,at,threadId?,
+      // callId?,documentId?,messageId?,kind?,text?,audioBase64,
+      // chunkSeq?,status?,thread?,call?,...}], timeout, ...}.
+      // No since param = baseline: returns the current seq at once
+      // with no events (then poll with since=<that seq>); use
+      // since=0 to replay retained events. A worker poll also
+      // auto-registers the worker, delivering queued items.
+      if (method === 'GET' && pathname === '/api/comms/poll') {
+        const phoneCode = cleanPhoneCode(url.searchParams.get('phoneId')
+          || url.searchParams.get('phoneCode')
+          || url.searchParams.get('deviceCode'));
+        let role = (url.searchParams.get('role') || '').trim().toLowerCase();
+        if (!role) role = phoneCode ? 'worker' : 'central';
+        if (role !== 'worker' && role !== 'central') {
+          return sendJson(res, 400, { error: 'role must be worker or central' });
+        }
+        if (role === 'worker' && !phoneCode) {
+          return sendJson(res, 400, { error: 'phoneId required for worker poll' });
+        }
+        let changed = cleanupComms();
+        let profileRegistered = role === 'central';
+        if (role === 'worker') {
+          const ensured = ensureWorkerRegistered(phoneCode);
+          profileRegistered = !!ensured.profile;
+          if (ensured.changed) changed = true;
+        }
+        if (changed) saveDb(); // persist without delaying signaling
+        const sinceRaw = url.searchParams.get('since');
+        if (sinceRaw == null || String(sinceRaw).trim() === '') {
+          return sendJson(res, 200, {
+            ok: true, role, phoneCode: phoneCode || '',
+            seq: db.commsSeq || 0, since: db.commsSeq || 0,
+            events: [], timeout: false, baseline: true,
+            profileRegistered, serverVersion: VERSION,
+          }, { 'Cache-Control': 'no-store' });
+        }
+        const since = Math.max(0, parseInt(sinceRaw, 10) || 0);
+        let timeoutS = parseFloat(url.searchParams.get('timeout'));
+        if (!Number.isFinite(timeoutS)) timeoutS = POLL_DEFAULT_TIMEOUT_S;
+        timeoutS = Math.min(POLL_MAX_TIMEOUT_S, Math.max(0, timeoutS));
+        let events = commsEventsSince(role, phoneCode, since);
+        let timedOut = false;
+        if (!events.length && timeoutS > 0) {
+          const waited = await waitForCommsEvents(
+            req, role, phoneCode, since, timeoutS * 1000);
+          events = waited.events;
+          timedOut = waited.timedOut && !events.length;
+        }
+        if (res.writableEnded || res.destroyed) return;
+        return sendJson(res, 200, {
+          ok: true, role, phoneCode: phoneCode || '',
+          seq: db.commsSeq || 0, since,
+          events: events.map(commsEventView),
+          timeout: timedOut, baseline: false,
+          profileRegistered, serverVersion: VERSION,
+        }, { 'Cache-Control': 'no-store' });
+      }
 
       // ---------- communication (v13): threads + push-to-talk calls ----------
       // POST /api/threads — CENTRAL ONLY creates a conversation.
@@ -2080,12 +2688,21 @@ const server = http.createServer(async (req, res) => {
         };
         db.threads[thread.id] = thread;
         cleanupComms();
+        emitCommsEvent('thread.created', 'worker',
+          thread.participants.map((pt) => pt.phoneCode), {
+            threadId: thread.id, messageId: first.id,
+            kind: first.kind, text: first.text,
+            senderRole: 'central', senderName: sender,
+            durationMs: first.durationMs, _audio: first.audioBase64,
+            thread: threadView(thread),
+          });
         await saveDb();
         return sendJson(res, 200, {
           ok: true,
           thread: threadView(thread, { withMessages: true }),
           recipientCount: thread.participants.length,
           warning: recipientWarning(thread.participants.length, 'message'),
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2095,6 +2712,7 @@ const server = http.createServer(async (req, res) => {
         if (cleanupComms()) await saveDb();
         return sendJson(res, 200, {
           threads: sortedThreads().map((t) => threadView(t)),
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2108,7 +2726,9 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'phoneCode required' });
         }
         let changed = cleanupComms();
-        const myProfile = db.profiles[phoneCode] || null;
+        const ensured = ensureWorkerRegistered(phoneCode);
+        const myProfile = ensured.profile;
+        if (ensured.changed) changed = true;
         if (myProfile && backfillCommsForProfile(myProfile) > 0) changed = true;
         const threads = [];
         let unreadTotal = 0;
@@ -2138,6 +2758,8 @@ const server = http.createServer(async (req, res) => {
           unreadTotal,
           phoneCode,
           profileRegistered: !!myProfile,
+          commsReachable: !!myProfile,
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2226,11 +2848,35 @@ const server = http.createServer(async (req, res) => {
           thread.messages = thread.messages.slice(-MAX_THREAD_MESSAGES);
         }
         thread.updatedAt = nowIso();
+        if (message.senderRole === 'central') {
+          emitCommsEvent('thread.message', 'worker',
+            threadParticipants(thread).map((pt) => pt.phoneCode), {
+              threadId: thread.id, messageId: message.id,
+              kind: message.kind, text: message.text,
+              senderRole: 'central', senderName: message.senderName,
+              durationMs: message.durationMs, _audio: message.audioBase64,
+              thread: threadView(thread),
+            });
+        } else {
+          emitCommsEvent('thread.message', 'both',
+            threadParticipants(thread)
+              .map((pt) => pt.phoneCode)
+              .filter((c) => c !== message.senderPhoneCode), {
+              threadId: thread.id, messageId: message.id,
+              kind: message.kind, text: message.text,
+              senderRole: 'worker',
+              senderPhoneCode: message.senderPhoneCode,
+              senderName: message.senderName,
+              durationMs: message.durationMs, _audio: message.audioBase64,
+              thread: threadView(thread),
+            });
+        }
         await saveDb();
         return sendJson(res, 200, {
           ok: true,
           message: messageView(message, false),
           thread: threadView(thread),
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2270,12 +2916,18 @@ const server = http.createServer(async (req, res) => {
           _seq: nextSeqOf(db.calls),
         };
         db.calls[call.id] = call;
+        emitCommsEvent('call.ringing', 'worker',
+          call.participants.map((pt) => pt.phoneCode), {
+            callId: call.id, status: call.status,
+            senderName: call.sender, call: callView(call),
+          });
         await saveDb();
         return sendJson(res, 200, {
           ok: true,
           call: callView(call),
           recipientCount: call.participants.length,
           warning: recipientWarning(call.participants.length, 'call'),
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2285,6 +2937,7 @@ const server = http.createServer(async (req, res) => {
         if (cleanupComms()) await saveDb();
         return sendJson(res, 200, {
           calls: sortedCalls().map((c) => callView(c)),
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2315,6 +2968,7 @@ const server = http.createServer(async (req, res) => {
             chunksAfter: afterSeq,
             excludeFrom: asCentral ? 'central' : phoneCode,
           }),
+          commsSeq: db.commsSeq || 0,
           serverVersion: VERSION,
         });
       }
@@ -2343,9 +2997,16 @@ const server = http.createServer(async (req, res) => {
             call.status = 'ended';
             call.endedAt = now;
             call.endReason = 'central-ended';
+            emitCommsEvent('call.ended', 'both',
+              callParticipants(call).map((pt) => pt.phoneCode), {
+                callId: call.id, status: call.status,
+                endReason: call.endReason, call: callView(call),
+              });
           }
           await saveDb();
-          return sendJson(res, 200, { ok: true, call: callView(call) });
+          return sendJson(res, 200, {
+            ok: true, call: callView(call), commsSeq: db.commsSeq || 0,
+          });
         }
         if (action === 'chunk') {
           let from = '';
@@ -2373,7 +3034,9 @@ const server = http.createServer(async (req, res) => {
               error: 'call is not active (status: ' + call.status + ')',
             });
           }
-          const audio = cleanAudio(body.audioBase64, MAX_CHUNK_B64_CHARS);
+          const audio = cleanAudio(
+            body.audioBase64 || body.audio || body.voiceBase64,
+            MAX_CHUNK_B64_CHARS);
           if (!audio) {
             return sendJson(res, 400, { error: 'audioBase64 required or too large' });
           }
@@ -2383,7 +3046,7 @@ const server = http.createServer(async (req, res) => {
             from,
             fromName,
             audioBase64: audio,
-            mime: 'audio/mp4',
+            mime: cleanMime(body.mime),
             durationMs: cleanDurationMs(body.durationMs),
             createdAt: now,
           };
@@ -2392,9 +3055,21 @@ const server = http.createServer(async (req, res) => {
           if (call.chunks.length > MAX_CALL_CHUNKS) {
             call.chunks = call.chunks.slice(-MAX_CALL_CHUNKS);
           }
+          // Relay first (wakes the other side's long-poll with the
+          // audio inline), persist after: no artificial delay.
+          emitCommsEvent('call.chunk',
+            from === 'central' ? 'worker' : 'both',
+            callParticipants(call)
+              .map((pt) => pt.phoneCode)
+              .filter((c) => c !== from), {
+              callId: call.id, chunkSeq: chunk.seq, from,
+              fromName, mime: chunk.mime,
+              durationMs: chunk.durationMs, _audio: audio,
+            });
           await saveDb();
           return sendJson(res, 200, {
-            ok: true, seq: chunk.seq, call: callView(call),
+            ok: true, seq: chunk.seq, chunkSeq: chunk.seq,
+            call: callView(call), commsSeq: db.commsSeq || 0,
           });
         }
         // answer / reject / leave: participant worker only.
@@ -2443,8 +3118,22 @@ const server = http.createServer(async (req, res) => {
             call.endReason = 'all-left';
           }
         }
+        emitCommsEvent(
+          action === 'answer' ? 'call.answered'
+            : (action === 'reject' ? 'call.rejected' : 'call.left'),
+          'both',
+          callParticipants(call)
+            .map((pt) => pt.phoneCode)
+            .filter((c) => c !== phoneCode), {
+            callId: call.id, status: call.status,
+            endReason: call.endReason || '',
+            phoneCode, participantState: me.state,
+            call: callView(call),
+          });
         await saveDb();
-        return sendJson(res, 200, { ok: true, call: callView(call) });
+        return sendJson(res, 200, {
+          ok: true, call: callView(call), commsSeq: db.commsSeq || 0,
+        });
       }
 
       // v11: owner-assigned route polylines per line/direction.
@@ -2508,7 +3197,9 @@ const server = http.createServer(async (req, res) => {
       // POST /api/staff  (upsert)
       if (method === 'POST' && pathname === '/api/staff') {
         const body = await readBody(req);
-        if (!isNonEmptyString(body.name)) {
+        // v14: fullName alone is enough; name+surname keep working.
+        const staffFullName = cleanFullName(body.fullName);
+        if (!isNonEmptyString(body.name) && !staffFullName) {
           return sendJson(res, 400, { error: 'name required' });
         }
         if (!STAFF_ROLES.includes(body.role)) {
@@ -2553,12 +3244,22 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
+        const staffSplit = staffFullName
+          ? splitFullName(staffFullName) : { firstName: '', surname: '' };
         const record = {
           id,
-          name: body.name.trim(),
+          name: isNonEmptyString(body.name)
+            ? body.name.trim() : staffSplit.firstName,
           surname: isNonEmptyString(body.surname)
             ? body.surname.trim()
-            : (body.surname === '' ? '' : (existing ? existing.surname || '' : '')),
+            : (body.surname === '' ? ''
+              : (staffSplit.surname
+                || (existing ? existing.surname || '' : ''))),
+          fullName: staffFullName || joinFullName(
+            isNonEmptyString(body.name) ? body.name.trim() : staffSplit.firstName,
+            isNonEmptyString(body.surname) ? body.surname.trim()
+              : (staffSplit.surname
+                || (existing ? existing.surname || '' : ''))),
           role: body.role,
           line: String(body.line).trim(),
           bus: body.bus != null && String(body.bus).trim() !== ''
@@ -2640,8 +3341,8 @@ const server = http.createServer(async (req, res) => {
         for (const device of sortedDevices()) {
           const bus = busView(device);
           const crew = [
-            { role: 'collector', roleAr: 'قابض', name: bus.collectorName, phone: bus.collectorPhone },
-            { role: 'driver', roleAr: 'سائق', name: bus.driverName, phone: bus.driverPhone },
+            { role: 'collector', roleAr: 'قابض', name: bus.collectorFullName || bus.collectorName, phone: bus.collectorPhone },
+            { role: 'driver', roleAr: 'سائق', name: bus.driverFullName || bus.driverName, phone: bus.driverPhone },
           ];
           for (const person of crew) {
             if (!person.name) continue;
@@ -2659,6 +3360,7 @@ const server = http.createServer(async (req, res) => {
             if (staffMatch) mergedStaffIds.add(staffMatch.id);
             results.push({
               name: person.name,
+              fullName: person.name,
               role: person.role,
               roleAr: person.roleAr,
               phone: phone || null,
@@ -2695,6 +3397,7 @@ const server = http.createServer(async (req, res) => {
           if (prev && String(prev.updatedAt || '') >= String(st.updatedAt || '')) continue;
           staffOnly.set(dedupeKey, {
             name: fullName,
+            fullName,
             role: roleKey || st.role,
             roleAr: st.role,
             phone: st.phone || null,
@@ -2715,6 +3418,42 @@ const server = http.createServer(async (req, res) => {
           });
         }
         results.push(...staffOnly.values());
+
+        // v14: registered workers (profile/heartbeat/sheet) who are
+        // not on a bus heartbeat crew list yet — searchable by full
+        // name and immediately reachable by phoneCode.
+        for (const worker of registeredWorkers()) {
+          const fullName = worker.fullName
+            || joinFullName(worker.firstName, worker.surname);
+          if (!fullName) continue;
+          if (!matchesNameQuery(queryNorm, fullName, worker.phone)) continue;
+          const dedupeKey = nameIdentityKey(fullName) + '|'
+            + (worker.role || 'collector');
+          if (seenOnBus.has(dedupeKey) || staffOnly.has(dedupeKey)) continue;
+          if (results.some((r) => r.phoneCode === worker.phoneCode)) continue;
+          results.push({
+            name: fullName,
+            fullName,
+            role: worker.role || 'collector',
+            roleAr: worker.role === 'driver' ? 'سائق' : 'قابض',
+            phone: worker.phone || null,
+            line: worker.line || '',
+            busNumber: worker.busNumber || null,
+            direction: null,
+            nextStation: null,
+            busCondition: '',
+            driverNote: '',
+            inspectionTime: '',
+            lastSeen: worker.lastSeen || null,
+            updatedAt: worker.updatedAt || worker.lastSeen || null,
+            photo: worker.photo || null,
+            staffId: null,
+            deviceCode: worker.phoneCode,
+            phoneCode: worker.phoneCode,
+            current: false,
+            source: 'profile',
+          });
+        }
 
         // Current assignments first (newest heartbeat first), then
         // staff-only records (newest update first).
@@ -2786,7 +3525,33 @@ const server = http.createServer(async (req, res) => {
             source, key, prevCondition[key], normalize);
           sheet[key] = condition[key];
         }
+        // v14 full-name compat on sheets (top level or inside sheet).
+        const sheetCollectorFullName = cleanFullName(
+            body.collectorFullName || sheet.collectorFullName
+            || body.fullName || sheet.fullName)
+          || cleanFullName(sheet.collector || sheet.collectorName
+            || body.collectorName)
+          || cleanFullName(prevSheet.collectorFullName) || '';
+        const sheetDriverFullName = cleanFullName(
+            body.driverFullName || sheet.driverFullName)
+          || cleanFullName(sheet.driver || sheet.driverName
+            || body.driverName)
+          || cleanFullName(prevSheet.driverFullName) || '';
+        sheet.collectorFullName = sheetCollectorFullName;
+        sheet.driverFullName = sheetDriverFullName;
+        sheet.fullName = sheetCollectorFullName;
+        if (!sheet.collector && sheetCollectorFullName) {
+          sheet.collector = sheetCollectorFullName;
+        }
+        if (!sheet.driver && sheetDriverFullName) {
+          sheet.driver = sheetDriverFullName;
+        }
         db.sheets[id] = {
+          collectorName: sheet.collector || '',
+          driverName: sheet.driver || '',
+          collectorFullName: sheetCollectorFullName,
+          driverFullName: sheetDriverFullName,
+          fullName: sheetCollectorFullName,
           collectorPhone: firstCleanPhone(
             [body.collectorPhone, body.collectorTel, body.collectorPhoneNumber,
              sheet.collectorPhone]) || prevSheet.collectorPhone || '',
@@ -2813,13 +3578,26 @@ const server = http.createServer(async (req, res) => {
           receivedAt: nowIso(),
           sheet: sheet,
         };
-        // v12.1: a sheet also (re)registers the worker profile, so
-        // papers can reach this phone even after a server wipe.
-        upsertProfileFromTraffic(body, db.sheets[id].line,
+        // v12.1/v14: a sheet also (re)registers the worker profile,
+        // so papers/messages/calls can reach this phone even after a
+        // server wipe (sheet names count as registration names).
+        upsertProfileFromTraffic({
+          ...body,
+          collectorName: body.collectorName || sheet.collector,
+          collectorFullName: sheetCollectorFullName,
+          driverName: body.driverName || sheet.driver,
+          driverFullName: sheetDriverFullName,
+          collectorPhone: db.sheets[id].collectorPhone,
+        }, db.sheets[id].line,
           firstCleanText([body.busNumber, body.bus], MAX_BUS_NUMBER_CHARS),
           db.sheets[id].receivedAt);
         await saveDb();
-        return sendJson(res, 200, { ok: true, id });
+        return sendJson(res, 200, {
+          ok: true, id,
+          profileRegistered: !!db.profiles[cleanPhoneCode(body.deviceCode)],
+          commsSeq: db.commsSeq || 0,
+          serverVersion: VERSION,
+        });
       }
 
       // GET /api/devices
@@ -2842,7 +3620,10 @@ const server = http.createServer(async (req, res) => {
             const v7 = sheetV7Fields(r);
             const ds = v7.driverSheet;
             const reste = resteFields(r);
-            const hay = [s.collector, s.driver, s.date, s.period, r.deviceCode,
+            const hay = [s.collector, s.driver, r.collectorName, r.driverName,
+              r.collectorFullName, r.driverFullName, r.fullName,
+              s.collectorFullName, s.driverFullName, s.fullName,
+              s.date, s.period, r.deviceCode,
               r.bus, sheetLine(r), reste.cashMoney, reste.remainingMoney,
               ...(Array.isArray(reste.remainingBundles)
                 ? reste.remainingBundles : []),
@@ -2882,6 +3663,19 @@ const server = http.createServer(async (req, res) => {
             || (record.sheet || {}).collectorPhone || '',
           driverPhone: record.driverPhone
             || (record.sheet || {}).driverPhone || '',
+          collectorName: record.collectorName
+            || (record.sheet || {}).collector || '',
+          driverName: record.driverName
+            || (record.sheet || {}).driver || '',
+          collectorFullName: cleanFullName(record.collectorFullName
+            || (record.sheet || {}).collectorFullName || record.fullName)
+            || cleanFullName((record.sheet || {}).collector) || '',
+          driverFullName: cleanFullName(record.driverFullName
+            || (record.sheet || {}).driverFullName)
+            || cleanFullName((record.sheet || {}).driver) || '',
+          fullName: cleanFullName(record.fullName
+            || record.collectorFullName)
+            || cleanFullName((record.sheet || {}).collector) || '',
           bundleSerials: normalizeBundleSerials((record.sheet || {}).bundleSerials),
           ...resteFields(record),
           ...sheetV7Fields(record),
@@ -2891,6 +3685,15 @@ const server = http.createServer(async (req, res) => {
             ...resteFields(record),
             ...sheetV7Fields(record),
             ...sheetConditionFields(record),
+            collectorFullName: cleanFullName(record.collectorFullName
+              || (record.sheet || {}).collectorFullName || record.fullName)
+              || cleanFullName((record.sheet || {}).collector) || '',
+            driverFullName: cleanFullName(record.driverFullName
+              || (record.sheet || {}).driverFullName)
+              || cleanFullName((record.sheet || {}).driver) || '',
+            fullName: cleanFullName(record.fullName
+              || record.collectorFullName)
+              || cleanFullName((record.sheet || {}).collector) || '',
           },
         });
       }
@@ -2909,7 +3712,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & push-to-talk voice calls) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & push-to-talk voice calls + v14 registration fix, long-poll comms signaling, in-app update, full-name compat) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
