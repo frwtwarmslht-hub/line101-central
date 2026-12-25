@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '16.0.0';
+const VERSION = '17.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2050,6 +2050,44 @@ function sheetSummary(record) {
   };
 }
 
+
+// ---------- v17: TomTom traffic flow tile proxy ----------
+// Key only from env TOMTOM_API_KEY (never in code/apps). Tiles cached
+// 5 min in memory and shared by all workers; monthly upstream cap
+// (default 150k, under TomTom free 200k) stops paid overage.
+const TOMTOM_API_KEY = process.env.TOMTOM_API_KEY || '';
+const TOMTOM_MONTHLY_CAP = Math.max(0, parseInt(process.env.TOMTOM_MONTHLY_CAP || '150000', 10) || 150000);
+const trafficCache = new Map(); // key -> {at, buf}
+let trafficMonth = ''; let trafficCount = 0;
+async function serveTrafficTile(res, z, x, y) {
+  if (!TOMTOM_API_KEY) return sendJson(res, 503, { error: 'traffic_not_configured' });
+  const key = z + '/' + x + '/' + y;
+  const now = Date.now();
+  const hit = trafficCache.get(key);
+  if (hit && now - hit.at < 5 * 60 * 1000) {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=300', 'X-Traffic-Cache': 'hit' });
+    return res.end(hit.buf);
+  }
+  const month = new Date(now).toISOString().slice(0, 7);
+  if (month !== trafficMonth) { trafficMonth = month; trafficCount = 0; }
+  if (trafficCount >= TOMTOM_MONTHLY_CAP) return sendJson(res, 429, { error: 'traffic_monthly_cap' });
+  const upstream = 'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/'
+    + z + '/' + x + '/' + y + '?apiVersion=2&style=dark&tileSize=256&key='
+    + encodeURIComponent(TOMTOM_API_KEY);
+  try {
+    const r = await fetch(upstream, { headers: { Accept: 'image/png' } });
+    if (!r.ok) return sendJson(res, 502, { error: 'traffic_upstream_' + r.status });
+    const buf = Buffer.from(await r.arrayBuffer());
+    trafficCount++;
+    if (trafficCache.size > 400) trafficCache.clear();
+    trafficCache.set(key, { at: now, buf });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=300', 'X-Traffic-Cache': 'miss' });
+    return res.end(buf);
+  } catch (e) {
+    return sendJson(res, 502, { error: 'traffic_upstream_error' });
+  }
+}
+
 // ---------- server ----------
 loadDb();
 
@@ -2113,6 +2151,17 @@ const server = http.createServer(async (req, res) => {
       const code = req.headers['x-central-code'];
       if (!code || code !== CENTRAL_CODE) {
         return sendJson(res, 401, { error: 'unauthorized' });
+      }
+
+      // GET /api/traffic/{z}/{x}/{y}.png — TomTom flow tile proxy (v17)
+      const tm = pathname.match(/^\/api\/traffic\/(\d+)\/(\d+)\/(\d+)\.png$/);
+      if (method === 'GET' && tm) {
+        const z = +tm[1], x = +tm[2], y = +tm[3];
+        const max = Math.pow(2, z);
+        if (z < 10 || z > 18 || x >= max || y >= max) {
+          return sendJson(res, 400, { error: 'bad_tile' });
+        }
+        return serveTrafficTile(res, z, x, y);
       }
 
       // POST /api/heartbeat
