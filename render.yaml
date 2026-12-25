@@ -20,3 +20,5 @@ services:
     envVars:
       - key: CENTRAL_CODE
         sync: false
+      - key: TOMTOM_API_KEY
+        sync: false
