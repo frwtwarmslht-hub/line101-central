@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '15.0.0';
+const VERSION = '16.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -997,7 +997,7 @@ function callView(call, opts) {
     recipientCount: callParticipants(call).length,
     nextSeq: call.nextSeq || 1,
   };
-  if (o.chunksAfter != null) {
+  if (o.chunksAfter != null && view.status === 'active') {
     view.chunks = (Array.isArray(call.chunks) ? call.chunks : [])
       .filter((c) => c.seq > o.chunksAfter && c.from !== o.excludeFrom)
       .map((c) => ({
@@ -1020,6 +1020,27 @@ function sortedCalls() {
     return (b._seq || 0) - (a._seq || 0);
   });
 }
+// v16: hangup is final on BOTH devices. Ending a call purges its
+// stored chunk audio and any queued call.chunk events, so no sound
+// from a finished call can be delivered or replayed on reconnect.
+function purgeCallAudio(call) {
+  if (Array.isArray(call.chunks)) call.chunks = [];
+  if (Array.isArray(db.commsEvents)) {
+    db.commsEvents = db.commsEvents.filter(
+      (ev) => !(ev.type === 'call.chunk' && ev.callId === call.id));
+  }
+}
+function endCallFinal(call, status, reason) {
+  call.status = status;
+  call.endedAt = nowIso();
+  call.endReason = reason;
+  purgeCallAudio(call);
+  emitCommsEvent(status === 'missed' ? 'call.missed'
+      : status === 'rejected' ? 'call.rejected' : 'call.ended',
+    'both', callParticipants(call).map((pt) => pt.phoneCode),
+    { callId: call.id, status: call.status, endReason: reason,
+      call: callView(call) });
+}
 // Lazy expiry/TTL, run on every comms access: ringing calls nobody
 // answered become 'missed', over-long calls end, old chunk audio is
 // purged (metadata/seq stay so polling never replays), and stored
@@ -1030,25 +1051,20 @@ function cleanupComms() {
   for (const call of Object.values(db.calls)) {
     const created = Date.parse(call.createdAt || '') || now;
     if (call.status === 'ringing' && now - created > CALL_RING_MS) {
-      call.status = 'missed';
-      call.endedAt = nowIso();
-      call.endReason = 'no-answer';
       changed = true;
-      emitCommsEvent('call.missed', 'both',
-        callParticipants(call).map((pt) => pt.phoneCode),
-        { callId: call.id, status: call.status, endReason: call.endReason, call: callView(call) });
+      endCallFinal(call, 'missed', 'no-answer');
     }
     if (call.status === 'active') {
       const answered = Date.parse(call.answeredAt || '') || created;
       if (now - answered > CALL_MAX_MS) {
-        call.status = 'ended';
-        call.endedAt = nowIso();
-        call.endReason = 'max-duration';
         changed = true;
-        emitCommsEvent('call.ended', 'both',
-          callParticipants(call).map((pt) => pt.phoneCode),
-          { callId: call.id, status: call.status, endReason: call.endReason, call: callView(call) });
+        endCallFinal(call, 'ended', 'max-duration');
       }
+    }
+    if (call.status !== 'ringing' && call.status !== 'active'
+        && Array.isArray(call.chunks) && call.chunks.length) {
+      purgeCallAudio(call);
+      changed = true;
     }
     if (Array.isArray(call.chunks)) {
       const endedAt = Date.parse(call.endedAt || '') || 0;
@@ -2901,6 +2917,17 @@ const server = http.createServer(async (req, res) => {
         const target = resolveTarget(body);
         if (target.error) return sendJson(res, 400, { error: target.error });
         cleanupComms();
+        // v16: fresh session — any previous ringing/active call to
+        // the same target ends finally (audio purged) before this one.
+        for (const old of Object.values(db.calls)) {
+          if ((old.status === 'ringing' || old.status === 'active')
+              && old.targetType === target.targetType
+              && cleanPhoneCode(old.targetPhoneCode) === target.targetPhoneCode
+              && (old.line || '') === (target.line || '')
+              && (old.busNumber || '') === (target.busNumber || '')) {
+            endCallFinal(old, 'ended', 'replaced-by-new-call');
+          }
+        }
         const call = {
           id: generateId(),
           targetType: target.targetType,
@@ -3000,14 +3027,9 @@ const server = http.createServer(async (req, res) => {
             });
           }
           if (call.status === 'ringing' || call.status === 'active') {
-            call.status = 'ended';
-            call.endedAt = now;
-            call.endReason = 'central-ended';
-            emitCommsEvent('call.ended', 'both',
-              callParticipants(call).map((pt) => pt.phoneCode), {
-                callId: call.id, status: call.status,
-                endReason: call.endReason, call: callView(call),
-              });
+            endCallFinal(call, 'ended', 'central-ended');
+          } else {
+            purgeCallAudio(call);
           }
           await saveDb();
           return sendJson(res, 200, {
@@ -3100,43 +3122,29 @@ const server = http.createServer(async (req, res) => {
           }
         } else if (action === 'reject') {
           if (me.state === 'ringing') me.state = 'rejected';
-          const anyAnswered = callParticipants(call)
-            .some((pt) => pt.state === 'answered');
-          const anyRinging = callParticipants(call)
-            .some((pt) => pt.state === 'ringing');
-          if (!anyAnswered && !anyRinging
-              && (call.status === 'ringing')) {
-            call.status = 'rejected';
-            call.endedAt = now;
-            call.endReason = 'rejected';
-          }
+          // v16: reject/leave ends the call finally on both devices.
+          if (call.status === 'ringing' || call.status === 'active') {
+            endCallFinal(call, 'rejected', 'rejected');
+          } else purgeCallAudio(call);
         } else { // leave
           if (me.state === 'answered' || me.state === 'ringing') {
             me.state = 'left';
           }
-          const anyAnswered = callParticipants(call)
-            .some((pt) => pt.state === 'answered');
-          const anyRinging = callParticipants(call)
-            .some((pt) => pt.state === 'ringing');
-          if (!anyAnswered && !anyRinging
-              && (call.status === 'ringing' || call.status === 'active')) {
-            call.status = 'ended';
-            call.endedAt = now;
-            call.endReason = 'all-left';
-          }
+          if (call.status === 'ringing' || call.status === 'active') {
+            endCallFinal(call, 'ended', 'worker-left');
+          } else purgeCallAudio(call);
         }
-        emitCommsEvent(
-          action === 'answer' ? 'call.answered'
-            : (action === 'reject' ? 'call.rejected' : 'call.left'),
-          'both',
-          callParticipants(call)
-            .map((pt) => pt.phoneCode)
-            .filter((c) => c !== phoneCode), {
-            callId: call.id, status: call.status,
-            endReason: call.endReason || '',
-            phoneCode, participantState: me.state,
-            call: callView(call),
-          });
+        if (action === 'answer') {
+          emitCommsEvent('call.answered', 'both',
+            callParticipants(call)
+              .map((pt) => pt.phoneCode)
+              .filter((c) => c !== phoneCode), {
+              callId: call.id, status: call.status,
+              endReason: call.endReason || '',
+              phoneCode, participantState: me.state,
+              call: callView(call),
+            });
+        }
         await saveDb();
         return sendJson(res, 200, {
           ok: true, call: callView(call), commsSeq: db.commsSeq || 0,
