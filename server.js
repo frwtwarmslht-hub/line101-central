@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '18.0.0';
+const VERSION = '19.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -242,7 +242,7 @@ const LINE_REFS = new Set(LINES.map((l) => l.ref));
 const STAFF_ROLES = ['سائق', 'قابض'];
 
 // ---------- storage ----------
-let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, commsSeq: 0, commsEvents: [] };
+let db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, congestion: [], commsSeq: 0, commsEvents: [] };
 
 function loadDb() {
   try {
@@ -263,6 +263,7 @@ function loadDb() {
       db.calls = (parsed.calls && typeof parsed.calls === 'object' && !Array.isArray(parsed.calls)) ? parsed.calls : {};
       // Pre-v14 data.json has no updates/commsSeq/commsEvents: default.
       db.updates = (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) ? parsed.updates : {};
+      db.congestion = Array.isArray(parsed.congestion) ? parsed.congestion.slice(-200) : [];
       db.commsSeq = Number.isFinite(parsed.commsSeq) ? Math.max(0, Math.trunc(parsed.commsSeq)) : 0;
       db.commsEvents = Array.isArray(parsed.commsEvents) ? parsed.commsEvents.slice(-MAX_COMMS_EVENTS) : [];
       // Never reuse a seq after a restart, even if events were capped.
@@ -274,7 +275,7 @@ function loadDb() {
     if (e.code !== 'ENOENT') {
       console.error('Warning: could not read data file, starting empty:', e.message);
     }
-    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, commsSeq: 0, commsEvents: [] };
+    db = { devices: {}, sheets: {}, staff: {}, profiles: {}, documents: {}, routes: {}, threads: {}, calls: {}, updates: {}, congestion: [], commsSeq: 0, commsEvents: [] };
   }
 }
 
@@ -2088,6 +2089,72 @@ async function serveTrafficTile(res, z, x, y) {
   }
 }
 
+// ---------- v19: congestion alerts on bus routes (TomTom flow) ----------
+const flowCache = new Map(); // rounded point -> {at, data}
+let flowMonth = ''; let flowCount = 0;
+async function flowSegment(lat, lon) {
+  const key = lat.toFixed(4) + ',' + lon.toFixed(4);
+  const now = Date.now();
+  const hit = flowCache.get(key);
+  if (hit && now - hit.at < 4 * 60 * 1000) return hit.data;
+  if (!TOMTOM_API_KEY) return null;
+  const month = new Date(now).toISOString().slice(0, 7);
+  if (month !== flowMonth) { flowMonth = month; flowCount = 0; }
+  if (flowCount >= 20000) return null;
+  const u = 'https://api.tomtom.com/traffic/services/4/flowSegmentData/relative0/15/json?unit=kmph&point='
+    + lat + ',' + lon + '&key=' + encodeURIComponent(TOMTOM_API_KEY);
+  try {
+    const r = await fetch(u, { headers: { Accept: 'application/json' } });
+    if (!r.ok) return null;
+    const j = await r.json();
+    flowCount++;
+    const d = j && j.flowSegmentData ? j.flowSegmentData : null;
+    if (flowCache.size > 600) flowCache.clear();
+    flowCache.set(key, { at: now, data: d });
+    return d;
+  } catch (e) { return null; }
+}
+async function checkCongestion(body) {
+  const line = String(body.line || '').trim().slice(0, 10);
+  const bus = String(body.bus || '').trim().slice(0, 20);
+  const points = Array.isArray(body.points) ? body.points.slice(0, 8) : [];
+  const alerts = []; const checked = [];
+  if (!Array.isArray(db.congestion)) db.congestion = [];
+  for (const pt of points) {
+    const lat = Number(pt.lat), lon = Number(pt.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const from = String(pt.from || '').trim().slice(0, 80);
+    const to = String(pt.to || '').trim().slice(0, 80);
+    const d = await flowSegment(lat, lon);
+    if (!d) { checked.push({ from, to, ok: false }); continue; }
+    const cur = Number(d.currentSpeed), free = Number(d.freeFlowSpeed);
+    const conf = Number(d.confidence);
+    const ratio = free > 0 ? cur / free : 1;
+    checked.push({ from, to, ok: true, currentSpeed: cur, freeFlowSpeed: free, ratio: Math.round(ratio * 100) / 100 });
+    const congested = !d.roadClosure && free >= 20 && cur <= 30 && ratio <= 0.55
+      && (!Number.isFinite(conf) || conf >= 0.4);
+    if (!congested && !d.roadClosure) continue;
+    const now = Date.now();
+    const existing = db.congestion.find((a) => a.line === line && a.from === from
+      && a.to === to && now - a.atMs < 20 * 60 * 1000);
+    if (existing) { alerts.push({ ...existing, isNew: false }); continue; }
+    const severity = d.roadClosure ? 'طريق مغلق' : (ratio <= 0.35 ? 'ازدحام شديد' : 'ازدحام');
+    const alert = {
+      id: 'cong-' + now + '-' + Math.random().toString(36).slice(2, 8),
+      at: new Date(now).toISOString(), atMs: now, line, bus, from, to,
+      lat, lon, currentSpeed: cur, freeFlowSpeed: free,
+      ratio: Math.round(ratio * 100) / 100, severity,
+      message: 'خط ' + line + ': ' + severity + ' بين ' + from + ' و' + to
+        + ' (السرعة ' + cur + ' بدل ' + free + ' كم/س)',
+    };
+    db.congestion.push(alert);
+    if (db.congestion.length > 200) db.congestion = db.congestion.slice(-200);
+    alerts.push({ ...alert, isNew: true });
+  }
+  if (alerts.some((a) => a.isNew)) await saveDb();
+  return { alerts, checked };
+}
+
 // ---------- server ----------
 loadDb();
 
@@ -2162,6 +2229,22 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'bad_tile' });
         }
         return serveTrafficTile(res, z, x, y);
+      }
+
+      // POST /api/congestion/check — worker sends route-ahead points
+      if (method === 'POST' && pathname === '/api/congestion/check') {
+        const body = await readBody(req);
+        const out = await checkCongestion(body || {});
+        return sendJson(res, 200, { ok: true, ...out },
+          { 'Cache-Control': 'no-store' });
+      }
+      // GET /api/congestion — latest alerts for central
+      if (method === 'GET' && pathname === '/api/congestion') {
+        const since = Number(url.searchParams.get('since') || 0) || 0;
+        const list = (Array.isArray(db.congestion) ? db.congestion : [])
+          .filter((a) => a.atMs > since).slice(-50).reverse();
+        return sendJson(res, 200, { ok: true, alerts: list },
+          { 'Cache-Control': 'no-store' });
       }
 
       // POST /api/heartbeat
