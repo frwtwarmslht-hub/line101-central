@@ -164,10 +164,17 @@
  * carried in the event, in-memory only). Old endpoints unchanged.
  * (3) in-app update: GET /api/update?app=subsidiary|central,
  * POST /api/update (secret, central) sets it, persisted; defaults
- * subsidiary 41 / central 29 with empty apkUrl.
+ * subsidiary 42 / central 30 with empty apkUrl.
  * (4) full-name compat: collectorFullName/driverFullName/fullName
  * accepted on heartbeat/sheet/profile/staff, name+surname keep
  * working, search matches the full name.
+ * New in v15: voice notes removed (thread messages are text only;
+ * an audio-only payload is rejected, old voice messages return no
+ * audio). Calls are open-mic continuous streaming: small mu-law
+ * chunks (250ms) carry the sender's clientSeq, relayed in the
+ * long-poll event and the call view so receivers reorder them in
+ * a jitter buffer instead of hearing gaps. Old AAC chunks from
+ * older apps still relay unchanged.
  */
 const http = require('http');
 const fs = require('fs');
@@ -181,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '14.0.0';
+const VERSION = '15.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -200,12 +207,11 @@ const MAX_DOC_BODY_CHARS = 10000;
 const MAX_DOC_SENDER_CHARS = 80;
 // v13 communication limits.
 const MAX_MSG_TEXT_CHARS = 2000;
-const MAX_VOICE_B64_CHARS = 900 * 1024; // voice note in a thread
-const MAX_CHUNK_B64_CHARS = 600 * 1024; // one push-to-talk chunk
+const MAX_CHUNK_B64_CHARS = 600 * 1024; // one call audio chunk (streamed mu-law is ~5.4k chars)
 const MAX_THREAD_MESSAGES = 500;
 const MAX_THREADS_KEPT = 200;
 const MAX_CALLS_KEPT = 100;
-const MAX_CALL_CHUNKS = 400;
+const MAX_CALL_CHUNKS = 4000; // 250ms streamed chunks: ~16 min of call
 const CALL_RING_MS = 90 * 1000;
 const CALL_MAX_MS = 30 * 60 * 1000;
 const CHUNK_AUDIO_TTL_MS = 15 * 60 * 1000;
@@ -215,8 +221,8 @@ const MAX_COMMS_EVENTS = 1000;
 const POLL_DEFAULT_TIMEOUT_S = 25;
 const POLL_MAX_TIMEOUT_S = 30;
 const UPDATE_DEFAULTS = {
-  subsidiary: { app: 'subsidiary', latestVersionCode: 41, versionName: '41', apkUrl: '', notes: '', mandatory: false },
-  central: { app: 'central', latestVersionCode: 29, versionName: '29', apkUrl: '', notes: '', mandatory: false },
+  subsidiary: { app: 'subsidiary', latestVersionCode: 42, versionName: '42', apkUrl: '', notes: '', mandatory: false },
+  central: { app: 'central', latestVersionCode: 30, versionName: '30', apkUrl: '', notes: '', mandatory: false },
 };
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
@@ -883,22 +889,21 @@ function cleanDurationMs(v) {
   if (!isFinite(n) || n < 0) return 0;
   return Math.min(Math.round(n), 5 * 60 * 1000);
 }
-// One thread message from a payload: text XOR voice note.
+// One thread message from a payload: text only (v15: voice notes
+// removed; an audio-only payload is rejected by returning null).
 function messageFromBody(body, senderRole, senderPhoneCode, senderName) {
   const text = normalizeSheetText(body.text, MAX_MSG_TEXT_CHARS, true);
-  const audio = cleanAudio(
-    body.audioBase64 || body.audio || body.voiceBase64, MAX_VOICE_B64_CHARS);
-  if (!text && !audio) return null;
+  if (!text) return null;
   return {
     id: generateId(),
     senderRole, // 'central' | 'worker'
     senderPhoneCode: senderPhoneCode || '',
     senderName: senderName || '',
-    kind: audio ? 'voice' : 'text',
-    text: audio ? '' : text,
-    audioBase64: audio,
-    mime: audio ? cleanMime(body.mime) : '',
-    durationMs: audio ? cleanDurationMs(body.durationMs) : 0,
+    kind: 'text',
+    text,
+    audioBase64: '',
+    mime: '',
+    durationMs: 0,
     createdAt: nowIso(),
     deliveredTo: [],
     readBy: [],
@@ -913,8 +918,8 @@ function messageView(m, includeAudio) {
     senderName: typeof r.senderName === 'string' ? r.senderName : '',
     kind: r.kind === 'voice' ? 'voice' : 'text',
     text: typeof r.text === 'string' ? r.text : '',
-    audioBase64: includeAudio && typeof r.audioBase64 === 'string'
-      ? r.audioBase64 : '',
+    // v15: voice notes removed — old ones return no audio.
+    audioBase64: '',
     mime: typeof r.mime === 'string' ? r.mime : '',
     durationMs: cleanDurationMs(r.durationMs),
     createdAt: r.createdAt || null,
@@ -1001,6 +1006,7 @@ function callView(call, opts) {
         fromName: c.fromName || '',
         audioBase64: typeof c.audioBase64 === 'string' ? c.audioBase64 : '',
         mime: c.mime || 'audio/mp4',
+        clientSeq: Number(c.clientSeq) || 0,
         durationMs: cleanDurationMs(c.durationMs),
         createdAt: c.createdAt || null,
       }));
@@ -2509,7 +2515,7 @@ const server = http.createServer(async (req, res) => {
       //   -> {app, latestVersionCode, versionName, apkUrl, notes,
       //       mandatory, serverVersion}
       // No app param -> {updates:{subsidiary:{...},central:{...}}}.
-      // Defaults: subsidiary 41, central 29, apkUrl '' (no update
+      // Defaults: subsidiary 42, central 30, apkUrl '' (no update
       // offered until central sets a real APK link).
       if (method === 'GET' && pathname === '/api/update') {
         const app = (url.searchParams.get('app') || '').trim().toLowerCase();
@@ -2668,7 +2674,7 @@ const server = http.createServer(async (req, res) => {
           || 'المركز';
         const first = messageFromBody(body, 'central', '', sender);
         if (!first) {
-          return sendJson(res, 400, { error: 'text or voice message required' });
+          return sendJson(res, 400, { error: 'text message required (voice notes removed)' });
         }
         cleanupComms();
         const now = nowIso();
@@ -2840,7 +2846,7 @@ const server = http.createServer(async (req, res) => {
           message = messageFromBody(body, 'worker', phoneCode, name);
         }
         if (!message) {
-          return sendJson(res, 400, { error: 'text or voice message required' });
+          return sendJson(res, 400, { error: 'text message required (voice notes removed)' });
         }
         if (!Array.isArray(thread.messages)) thread.messages = [];
         thread.messages.push(message);
@@ -3047,6 +3053,7 @@ const server = http.createServer(async (req, res) => {
             fromName,
             audioBase64: audio,
             mime: cleanMime(body.mime),
+            clientSeq: Math.max(0, Math.floor(Number(body.clientSeq) || 0)),
             durationMs: cleanDurationMs(body.durationMs),
             createdAt: now,
           };
@@ -3063,7 +3070,7 @@ const server = http.createServer(async (req, res) => {
               .map((pt) => pt.phoneCode)
               .filter((c) => c !== from), {
               callId: call.id, chunkSeq: chunk.seq, from,
-              fromName, mime: chunk.mime,
+              fromName, mime: chunk.mime, clientSeq: chunk.clientSeq,
               durationMs: chunk.durationMs, _audio: audio,
             });
           await saveDb();
@@ -3712,7 +3719,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & push-to-talk voice calls + v14 registration fix, long-poll comms signaling, in-app update, full-name compat) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & voice calls + v14 registration fix + v15 text-only messages, open-mic streamed call audio (mu-law clientSeq jitter reorder), long-poll comms signaling, in-app update, full-name compat) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
