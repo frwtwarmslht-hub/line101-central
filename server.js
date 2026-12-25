@@ -189,7 +189,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.1.3';
+const VERSION = '19.2.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2224,6 +2224,50 @@ async function rasterFlowAtZoom(lat, lon, z) {
   return { _error: 'no_color', counts };
 }
 
+// Bus-based congestion: TomTom flow has no Algeria coverage (tiles
+// transparent, segment API 400), so ETUS buses themselves are sensors.
+// Alert when 2+ buses are slow on same segment, or one bus stays slow
+// across two checks >=150s apart. Cooldown 20 min per segment.
+const slowReports = new Map();
+function busCongestion(body) {
+  const line = String(body.line || '').trim().slice(0, 10);
+  const bus = String(body.bus || '').trim().slice(0, 20);
+  const from = String(body.currentFrom || '').trim().slice(0, 80);
+  const to = String(body.currentTo || '').trim().slice(0, 80);
+  const speed = Number(body.speedKmh);
+  if (!line || !from || !to || !Number.isFinite(speed)) return [];
+  const key = line + '|' + from + '|' + to;
+  const now = Date.now();
+  if (speed > 14) { // moving again: clear this bus from segment
+    const r = slowReports.get(key);
+    if (r) { r.buses.delete(bus); if (!r.buses.size) slowReports.delete(key); }
+    return [];
+  }
+  let r = slowReports.get(key);
+  if (!r) { r = { buses: new Map(), firstAt: now }; slowReports.set(key, r); }
+  const prev = r.buses.get(bus);
+  r.buses.set(bus, now);
+  const sustained = prev && now - prev >= 150000;
+  if (r.buses.size < 2 && !sustained) return [];
+  if (!Array.isArray(db.congestion)) db.congestion = [];
+  const existing = db.congestion.find((a) => a.line === line && a.from === from
+    && a.to === to && now - a.atMs < 20 * 60 * 1000);
+  if (existing) return [{ ...existing, isNew: false }];
+  const severity = speed <= 7 ? 'ازدحام شديد' : 'ازدحام';
+  const alert = {
+    id: 'cong-' + now + '-' + Math.random().toString(36).slice(2, 8),
+    at: new Date(now).toISOString(), atMs: now, line, bus, from, to,
+    currentSpeed: Math.round(speed), freeFlowSpeed: null, severity,
+    source: 'etus-buses', slowBuses: r.buses.size,
+    message: 'خط ' + line + ': ' + severity + ' بين ' + from + ' و' + to
+      + ' (حافلاتنا بطيئة هناك: ' + Math.round(speed) + ' كم/س)',
+  };
+  db.congestion.push(alert);
+  if (db.congestion.length > 200) db.congestion = db.congestion.slice(-200);
+  saveDb();
+  return [{ ...alert, isNew: true }];
+}
+
 async function checkCongestion(body) {
   const line = String(body.line || '').trim().slice(0, 10);
   const bus = String(body.bus || '').trim().slice(0, 20);
@@ -2263,7 +2307,7 @@ async function checkCongestion(body) {
     alerts.push({ ...alert, isNew: true });
   }
   if (alerts.some((a) => a.isNew)) await saveDb();
-  return { alerts, checked };
+  return { alerts: alerts.concat(busCongestion(body)), checked };
 }
 
 // ---------- server ----------
