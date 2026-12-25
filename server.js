@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.0.0';
+const VERSION = '19.0.1';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2101,11 +2101,11 @@ async function flowSegment(lat, lon) {
   const month = new Date(now).toISOString().slice(0, 7);
   if (month !== flowMonth) { flowMonth = month; flowCount = 0; }
   if (flowCount >= 20000) return null;
-  const u = 'https://api.tomtom.com/traffic/services/4/flowSegmentData/relative0/15/json?unit=kmph&point='
+  const u = 'https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json?unit=kmph&point='
     + lat + ',' + lon + '&key=' + encodeURIComponent(TOMTOM_API_KEY);
   try {
     const r = await fetch(u, { headers: { Accept: 'application/json' } });
-    if (!r.ok) return null;
+    if (!r.ok) return { _error: r.status };
     const j = await r.json();
     flowCount++;
     const d = j && j.flowSegmentData ? j.flowSegmentData : null;
@@ -2126,7 +2126,7 @@ async function checkCongestion(body) {
     const from = String(pt.from || '').trim().slice(0, 80);
     const to = String(pt.to || '').trim().slice(0, 80);
     const d = await flowSegment(lat, lon);
-    if (!d) { checked.push({ from, to, ok: false }); continue; }
+    if (!d || d._error) { checked.push({ from, to, ok: false, error: d ? d._error : 'no_data' }); continue; }
     const cur = Number(d.currentSpeed), free = Number(d.freeFlowSpeed);
     const conf = Number(d.confidence);
     const ratio = free > 0 ? cur / free : 1;
