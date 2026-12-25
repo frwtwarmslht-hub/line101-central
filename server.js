@@ -189,7 +189,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.1.0';
+const VERSION = '19.1.1';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2184,7 +2184,7 @@ async function rasterFlowAt(lat, lon) {
     { name: 'darkred', rgb: [173, 0, 0], ratio: 0.15, cur: 7, free: 45 },
   ];
   const counts = {};
-  for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) {
+  for (let dy = -14; dy <= 14; dy++) for (let dx = -14; dx <= 14; dx++) {
     const x = px + dx, y = py + dy;
     if (x < 0 || y < 0 || x >= img.w || y >= img.h) continue;
     const i = (y * img.w + x) * img.bpp;
@@ -2206,7 +2206,7 @@ async function rasterFlowAt(lat, lon) {
         confidence: 0.8, source: 'raster-' + name, counts };
     }
   }
-  return null;
+  return { _error: 'no_color', counts };
 }
 
 async function checkCongestion(body) {
@@ -2222,7 +2222,7 @@ async function checkCongestion(body) {
     const to = String(pt.to || '').trim().slice(0, 80);
     let d = await flowSegment(lat, lon);
     if (!d || d._error) d = await rasterFlowAt(lat, lon).catch(() => null);
-    if (!d || d._error) { checked.push({ from, to, ok: false, error: d ? d._error : 'no_data' }); continue; }
+    if (!d || d._error) { checked.push({ from, to, ok: false, error: d ? d._error : 'no_data', counts: d ? d.counts : undefined }); continue; }
     const cur = Number(d.currentSpeed), free = Number(d.freeFlowSpeed);
     const conf = Number(d.confidence);
     const ratio = free > 0 ? cur / free : 1;
