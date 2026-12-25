@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '20.0.0';
+const VERSION = '20.0.1';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -221,8 +221,8 @@ const MAX_COMMS_EVENTS = 1000;
 const POLL_DEFAULT_TIMEOUT_S = 25;
 const POLL_MAX_TIMEOUT_S = 30;
 const UPDATE_DEFAULTS = {
-  subsidiary: { app: 'subsidiary', latestVersionCode: 42, versionName: '42', apkUrl: '', notes: '', mandatory: false },
-  central: { app: 'central', latestVersionCode: 30, versionName: '30', apkUrl: '', notes: '', mandatory: false },
+  subsidiary: { app: 'subsidiary', latestVersionCode: 56, versionName: '56', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V56/subsidiary56.apk', notes: '', mandatory: false },
+  central: { app: 'central', latestVersionCode: 37, versionName: '37', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V56/central37.apk', notes: '', mandatory: false },
 };
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
