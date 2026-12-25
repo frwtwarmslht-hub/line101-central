@@ -189,7 +189,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.1.2';
+const VERSION = '19.1.3';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2163,7 +2163,15 @@ function decodePng(buf) {
   return { w, h, bpp, data: out };
 }
 async function rasterFlowAt(lat, lon) {
-  const z = 15, n = Math.pow(2, z);
+  for (const z of [15, 13, 11]) {
+    const r = await rasterFlowAtZoom(lat, lon, z).catch(() => null);
+    if (r && !r._error) return r;
+    if (z === 11) return r;
+  }
+  return null;
+}
+async function rasterFlowAtZoom(lat, lon, z) {
+  const n = Math.pow(2, z);
   const xf = (lon + 180) / 360 * n;
   const sin = Math.sin(lat * Math.PI / 180);
   const yf = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * n;
