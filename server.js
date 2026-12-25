@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '17.0.0';
+const VERSION = '18.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2072,7 +2072,7 @@ async function serveTrafficTile(res, z, x, y) {
   if (month !== trafficMonth) { trafficMonth = month; trafficCount = 0; }
   if (trafficCount >= TOMTOM_MONTHLY_CAP) return sendJson(res, 429, { error: 'traffic_monthly_cap' });
   const upstream = 'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/'
-    + z + '/' + x + '/' + y + '?apiVersion=2&style=dark&tileSize=256&key='
+    + z + '/' + x + '/' + y + '?apiVersion=2&style=light&tileSize=512&key='
     + encodeURIComponent(TOMTOM_API_KEY);
   try {
     const r = await fetch(upstream, { headers: { Accept: 'image/png' } });
