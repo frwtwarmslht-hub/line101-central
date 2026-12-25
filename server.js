@@ -189,7 +189,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '19.1.1';
+const VERSION = '19.1.2';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -2184,6 +2184,13 @@ async function rasterFlowAt(lat, lon) {
     { name: 'darkred', rgb: [173, 0, 0], ratio: 0.15, cur: 7, free: 45 },
   ];
   const counts = {};
+  let opaque = 0;
+  for (let i = 0; i < img.w * img.h; i++) {
+    const j = i * img.bpp;
+    if (img.bpp === 4 && img.data[j + 3] < 120) continue;
+    opaque++;
+  }
+  counts._opaque = opaque; counts._size = img.w + 'x' + img.h + 'x' + img.bpp;
   for (let dy = -14; dy <= 14; dy++) for (let dx = -14; dx <= 14; dx++) {
     const x = px + dx, y = py + dy;
     if (x < 0 || y < 0 || x >= img.w || y >= img.h) continue;
@@ -2286,6 +2293,13 @@ const server = http.createServer(async (req, res) => {
     // visible to passengers on it (same rules as /public/buses).
     if (method === 'GET' && pathname === '/public/lines') {
       const counts = {};
+  let opaque = 0;
+  for (let i = 0; i < img.w * img.h; i++) {
+    const j = i * img.bpp;
+    if (img.bpp === 4 && img.data[j + 3] < 120) continue;
+    opaque++;
+  }
+  counts._opaque = opaque; counts._size = img.w + 'x' + img.h + 'x' + img.bpp;
       for (const bus of publicBuses(null)) {
         counts[bus.line] = (counts[bus.line] || 0) + 1;
       }
