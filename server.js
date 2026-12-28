@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v21.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v21.0.1
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -184,7 +184,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '21.0.0';
+const VERSION = '21.0.1';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -217,8 +217,8 @@ const MAX_COMMS_EVENTS = 1000;
 const POLL_DEFAULT_TIMEOUT_S = 25;
 const POLL_MAX_TIMEOUT_S = 30;
 const UPDATE_DEFAULTS = {
-  subsidiary: { app: 'subsidiary', latestVersionCode: 60, versionName: '60', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V60/subsidiary60.apk', notes: '', mandatory: false },
-  central: { app: 'central', latestVersionCode: 38, versionName: '38', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V60/central38.apk', notes: '', mandatory: false },
+  subsidiary: { app: 'subsidiary', latestVersionCode: 61, versionName: '61', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V61/subsidiary61.apk', notes: 'واجهة 2099 هولوغرافية بسيطة وأنيقة', mandatory: false },
+  central: { app: 'central', latestVersionCode: 39, versionName: '39', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V61/central39.apk', notes: 'مركز 2099 هولوغرافي مهني', mandatory: false },
 };
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
