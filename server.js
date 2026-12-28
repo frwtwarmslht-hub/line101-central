@@ -188,7 +188,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '20.0.3';
+const VERSION = '20.0.4';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -221,7 +221,7 @@ const MAX_COMMS_EVENTS = 1000;
 const POLL_DEFAULT_TIMEOUT_S = 25;
 const POLL_MAX_TIMEOUT_S = 30;
 const UPDATE_DEFAULTS = {
-  subsidiary: { app: 'subsidiary', latestVersionCode: 58, versionName: '58', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V58/subsidiary58.apk', notes: '', mandatory: false },
+  subsidiary: { app: 'subsidiary', latestVersionCode: 59, versionName: '59', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V59/subsidiary59.apk', notes: '', mandatory: false },
   central: { app: 'central', latestVersionCode: 37, versionName: '37', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V56/central37.apk', notes: '', mandatory: false },
 };
 
