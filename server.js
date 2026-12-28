@@ -1,6 +1,6 @@
 'use strict';
 /**
- * ETUS Sétif — Central Server (all lines + staff) — v20.0.0
+ * ETUS Sétif — Central Server (all lines + staff) — v21.0.0
  * Plain Node.js http, no external dependencies.
  * Storage: JSON file (DATA_FILE env, default ./data.json), atomic writes.
  * Auth: header  x-central-code  must equal env CENTRAL_CODE (default "101", local test only).
@@ -23,9 +23,9 @@
  * their CURRENT line/bus from the latest heartbeat naming them, merged
  * with the staff registry (photo/phone) when the name matches.
  * New in v5: collector sheets carry bundleSerials (the collector's eight
- * bundle serial numbers, exactly as written) and remainingMoney (باقي المال);
+ * bundle serial numbers, exactly as written);
  * both are normalized, stored, and returned in sheet list/detail.
- * Older sheets without them return eight empty serials and empty money.
+ * Older sheets without them return eight empty serials.
  * New in v5.1: collector sheets also keep collectorPhone/driverPhone
  * (sent by the subsidiary with the sheet) and return them in sheet
  * list/detail, so the central app can print them in the sheet PDF.
@@ -52,7 +52,7 @@
  * returned at top level and inside the sheet object in sheet list/detail.
  * Merge rule (same spirit as v6): a field ABSENT from the payload keeps
  * its stored value, so an older app never erases it — this now also
- * covers bundleSerials/remainingMoney/bus/line when omitted. A field
+ * covers bundleSerials/bus/line when omitted. A field
  * sent empty/null clears it (counts clear to 0; driverSheet:null clears
  * the whole driver sheet, while driverSheet:{} keeps every sub-field,
  * since each sub-field is absent). Invalid values (wrong type, unknown
@@ -60,24 +60,20 @@
  * counts, and a driverSheet of empty strings. Sheet search (q) also
  * matches serviceNumber and driverSheet driverName/anomalies/busNumber
  * (Arabic spelling variants folded, as in /api/search).
- * New in v8: LE RESTE correction. LE RESTE is the bundles REMAINING at
- * the end of work, not money. Sheets accept remainingBundles (array of
- * remaining bundle serials exactly as written; a plain count or a
- * separated string is also accepted), remainingBundlesCount, cashMoney
- * (النقد, kept as written), and bundleValue/total/difference if sent
- * (aliases totalMoney/resteTotal, resteDifference). One bundle =
- * 2000 DZD and bundles value + cash should total 18000 DZD, so the
- * server recomputes bundleValue = count x 2000, total and
- * difference = total - 18000 whenever the inputs are known, and
- * returns remainingBundles/remainingBundlesCount/cashMoney/
- * bundleValue/total/difference (top level and inside the sheet) in
- * sheet list/detail; sheet search also matches the remaining serials
- * and cash. Backward compatible: old remainingMoney maps to cashMoney
- * (and remainingMoney is kept in sync with the cash for old central
- * apps); a field ABSENT from an old payload keeps its stored value, so
- * old payloads never erase the new fields; a field sent empty/null
- * clears it. Unknown remaining bundles return null (not []), so an
- * old sheet is never mistaken for "0 bundles remaining".
+ * LE RESTE: the bundles REMAINING at the end of work, not money.
+ * Sheets accept remainingBundles (array of remaining bundle serials
+ * exactly as written; a plain count or a separated string is also
+ * accepted) and remainingBundlesCount, returned top level and inside
+ * the sheet in list/detail; sheet search matches the remaining
+ * serials. There is no money account: old money fields sent by older
+ * apps are accepted and ignored, never stored or returned. A field
+ * ABSENT from an old payload keeps its stored value; sent empty/null
+ * clears it. Unknown remaining bundles return null (not []).
+ * New in v21: /api/workers alias for /api/profiles, sheets sorted by
+ * receivedAt descending, coalesced/debounced compact persistence
+ * (call-chunk audio never persisted), termini filled for
+ * 104/105/106A/106B (106C still unknown), update defaults
+ * subsidiary 60 / central 38.
  * New in v9: public, read-only passenger endpoints WITHOUT the secret:
  * GET /public/lines and GET /public/buses?line=101 (line omitted = all
  * lines). Public buses are built from an explicit whitelist — only
@@ -188,7 +184,7 @@ const DATA_FILE = process.env.DATA_FILE
   : path.join(__dirname, 'data.json');
 const MAX_BODY = 2 * 1024 * 1024; // 2 MB (staff photos travel as base64)
 const MAX_PHOTO_CHARS = 400 * 1024; // ~400 KB of base64 characters
-const VERSION = '20.0.4';
+const VERSION = '21.0.0';
 const MAX_NAME_CHARS = 80;
 const MAX_BUS_NUMBER_CHARS = 20;
 const MAX_PHONE_CHARS = 25;
@@ -221,18 +217,18 @@ const MAX_COMMS_EVENTS = 1000;
 const POLL_DEFAULT_TIMEOUT_S = 25;
 const POLL_MAX_TIMEOUT_S = 30;
 const UPDATE_DEFAULTS = {
-  subsidiary: { app: 'subsidiary', latestVersionCode: 59, versionName: '59', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V59/subsidiary59.apk', notes: '', mandatory: false },
-  central: { app: 'central', latestVersionCode: 37, versionName: '37', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V56/central37.apk', notes: '', mandatory: false },
+  subsidiary: { app: 'subsidiary', latestVersionCode: 60, versionName: '60', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V60/subsidiary60.apk', notes: '', mandatory: false },
+  central: { app: 'central', latestVersionCode: 38, versionName: '38', apkUrl: 'https://github.com/frwtwarmslht-hub/line101-central/releases/download/V60/central38.apk', notes: '', mandatory: false },
 };
 
 // Verified ETUS Sétif lines. Empty from/to = termini not yet confirmed.
 const LINES = [
   { ref: '101', from: 'حي الأبراج', to: 'محطة نقل المسافرين' },
   { ref: '103', from: 'المحطة البرية', to: 'حي الهضاب' },
-  { ref: '104', from: '', to: '' },
-  { ref: '105', from: '', to: '' },
-  { ref: '106A', from: '', to: '' },
-  { ref: '106B', from: '', to: '' },
+  { ref: '104', from: 'المحطة البرية', to: 'حي الهضاب' },
+  { ref: '105', from: 'المحطة البرية', to: 'حي الهضاب' },
+  { ref: '106A', from: 'وسط المدينة', to: 'حي 5 جويلية 1962' },
+  { ref: '106B', from: 'عين الرمان', to: 'وسط المدينة' },
   { ref: '106C', from: '', to: '' },
   { ref: '107', from: 'المحطة البرية', to: 'حي 75 مسكن (عين أرنات)' },
   { ref: '108', from: 'محطة المسافرين', to: 'شوف لكداد' },
@@ -265,6 +261,24 @@ function loadDb() {
       db.updates = (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) ? parsed.updates : {};
       db.commsSeq = Number.isFinite(parsed.commsSeq) ? Math.max(0, Math.trunc(parsed.commsSeq)) : 0;
       db.commsEvents = Array.isArray(parsed.commsEvents) ? parsed.commsEvents.slice(-MAX_COMMS_EVENTS) : [];
+      // v21: drop any old money-account fields / persisted chunk
+      // audio from an older data.json (bundles-only LE RESTE).
+      for (const rec of Object.values(db.sheets)) {
+        if (rec && typeof rec === 'object') {
+          for (const k of ['cashMoney', 'cash', 'bundleValue',
+            'remainingBundlesValue', 'bundlesValue', 'total',
+            'totalMoney', 'resteTotal', 'difference',
+            'resteDifference', 'totalDifference', 'remainingMoney']) {
+            delete rec[k];
+            if (rec.sheet && typeof rec.sheet === 'object') delete rec.sheet[k];
+          }
+        }
+      }
+      for (const call of Object.values(db.calls)) {
+        if (call && Array.isArray(call.chunks)) {
+          for (const c of call.chunks) if (c) delete c.audioBase64;
+        }
+      }
       // Never reuse a seq after a restart, even if events were capped.
       for (const ev of db.commsEvents) {
         if (ev && Number.isFinite(ev.seq)) db.commsSeq = Math.max(db.commsSeq, ev.seq);
@@ -278,11 +292,31 @@ function loadDb() {
   }
 }
 
-let writeChain = Promise.resolve();
-function saveDb() {
-  // Serialize writes; each write is atomic (tmp file + rename).
-  const snapshot = JSON.stringify(db, (k, v) => (k === '_audio' ? undefined : v), 2);
-  writeChain = writeChain.then(() => new Promise((resolve) => {
+// Coalesced/debounced persistence (v21): bursts of saveDb() calls
+// (call chunks, heartbeats) collapse into one write after a short
+// quiet window; callers awaiting saveDb() still resolve only after
+// the write that covers their change has landed. A change made while
+// a write is in flight schedules exactly one follow-up write.
+// Call-chunk / voice audio is in-memory only and is never persisted,
+// and the JSON is written compact (no pretty indent).
+let saveTimer = null;
+let saveWaiters = [];
+let saveInFlight = null;
+let saveAgain = false;
+const SAVE_DEBOUNCE_MS = 150;
+function persistedSnapshot() {
+  return JSON.stringify(db, function (k, v) {
+    if (k === '_audio' || k === 'audioBase64') return undefined;
+    return v;
+  });
+}
+function flushSaveDb() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  if (saveInFlight) { saveAgain = true; return saveInFlight; }
+  const waiters = saveWaiters;
+  saveWaiters = [];
+  const snapshot = persistedSnapshot();
+  saveInFlight = new Promise((resolve) => {
     const tmp = DATA_FILE + '.tmp.' + process.pid;
     fs.mkdir(path.dirname(DATA_FILE), { recursive: true }, (mkErr) => {
       if (mkErr) { console.error('mkdir failed:', mkErr.message); return resolve(); }
@@ -294,8 +328,25 @@ function saveDb() {
         });
       });
     });
-  }));
-  return writeChain;
+  }).then(() => {
+    saveInFlight = null;
+    for (const w of waiters) w();
+    if (saveAgain || saveWaiters.length) {
+      saveAgain = false;
+      return flushSaveDb();
+    }
+    return undefined;
+  });
+  return saveInFlight;
+}
+function saveDb() {
+  return new Promise((resolve) => {
+    saveWaiters.push(resolve);
+    if (saveInFlight) { saveAgain = true; return; }
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSaveDb, SAVE_DEBOUNCE_MS);
+    if (saveTimer.unref) saveTimer.unref();
+  });
 }
 
 // ---------- helpers ----------
@@ -1488,8 +1539,14 @@ function waitForCommsEvents(req, role, phoneCode, since, timeoutMs) {
 
 // ---------- in-app update (v14) ----------
 function updateView(app) {
-  const stored = (db.updates && db.updates[app]) || {};
   const d = UPDATE_DEFAULTS[app];
+  let stored = (db.updates && db.updates[app]) || {};
+  const storedCode = parseInt(stored.latestVersionCode, 10);
+  // A newer built-in default (new server release) wins over a stale
+  // stored offer, so publishing server+APKs is enough to offer it.
+  if (!Number.isFinite(storedCode) || storedCode < d.latestVersionCode) {
+    stored = {};
+  }
   const code = parseInt(stored.latestVersionCode, 10);
   return {
     app,
@@ -1634,44 +1691,22 @@ function normalizeBundleSerials(v) {
   return out;
 }
 
-// Remaining money (باقي المال): kept as written, string form.
-// v8: this legacy field is really the CASH (النقد); it maps to
-// cashMoney and is kept in sync with it for old central apps.
-function normalizeRemainingMoney(v) {
-  if (v == null) return '';
-  return String(v).trim().slice(0, 40);
+// ---------- LE RESTE (v21: bundles only, no money account) ----------
+// LE RESTE = bundles remaining at end of work, never money. The old
+// money-account fields sent by older apps are accepted and ignored:
+// they are stripped from the payload and never stored or returned.
+const IGNORED_MONEY_KEYS = ['cashMoney', 'cash', 'bundleValue',
+  'remainingBundlesValue', 'bundlesValue', 'total', 'totalMoney',
+  'resteTotal', 'difference', 'resteDifference', 'totalDifference',
+  'remainingMoney'];
+function stripIgnoredMoneyKeys(obj) {
+  if (obj && typeof obj === 'object') {
+    for (const k of IGNORED_MONEY_KEYS) delete obj[k];
+  }
+  return obj;
 }
-
-// ---------- LE RESTE correction (v8) ----------
-// LE RESTE = bundles remaining at end of work. Bundle = 2000 DZD,
-// bundles value + cash should = 18000 DZD.
-const BUNDLE_VALUE_DZD = 2000;
-const EXPECTED_TOTAL_DZD = 18000;
 const MAX_REMAINING_BUNDLES = 64;
 
-// Parse a money value: number, or string like "4 000 DA" / "4000 دج".
-// Returns a finite number or null when unusable.
-function parseMoneyValue(v) {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v !== 'string') return null;
-  let t = v.trim()
-    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
-    .replace(/دج/g, ' ')
-    .replace(/\b(da|dzd|dinars?)\b/gi, ' ')
-    .replace(/[\s\u00A0\u202F_']/g, '');
-  if (/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, '');
-  else if (/^[+-]?\d+,\d{1,2}$/.test(t)) t = t.replace(',', '.');
-  if (!/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(t)) return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
-}
-// Cash (النقد): kept as written, string form, like remainingMoney.
-// Returns null for a wrong type (meaning: keep previous).
-function normalizeCashMoney(v) {
-  if (typeof v !== 'string' && typeof v !== 'number') return null;
-  return String(v).trim().slice(0, 40);
-}
 // Remaining bundles input -> { serials, count } or null when invalid.
 // Array = serials exactly as written (objects with .serial accepted),
 // count = array length (empty array = explicitly 0 remaining).
@@ -1706,12 +1741,16 @@ function normalizeRemainingBundles(v) {
   return null;
 }
 function normalizeResteCount(v) {
-  const n = parseMoneyValue(v);
+  let n = null;
+  if (typeof v === 'number' && Number.isFinite(v)) n = v;
+  else if (typeof v === 'string' && /^[+-]?\d+(\.\d+)?$/.test(v.trim())) {
+    n = Number(v.trim());
+  }
   return n == null ? null : Math.max(0, Math.round(n));
 }
-// All v8 LE RESTE fields of a stored record, derived consistently:
-// inside-sheet wins over record level; old records (only
-// remainingMoney) map it to cashMoney with remainingBundles null.
+// LE RESTE fields of a stored record: remaining bundles only.
+// Inside-sheet wins over record level; unknown returns null (not []),
+// so an old sheet is never mistaken for "0 bundles remaining".
 function resteFields(record) {
   const r = record || {};
   const sh = r.sheet || {};
@@ -1728,31 +1767,9 @@ function resteFields(record) {
   if (countField != null && (count == null || countField > count)) {
     count = countField;
   }
-  let cashMoney = normalizeCashMoney(pick('cashMoney'));
-  if (cashMoney == null || cashMoney === '') {
-    cashMoney = normalizeRemainingMoney(pick('remainingMoney'));
-  }
-  const cash = parseMoneyValue(cashMoney);
-  let bundleValue = parseMoneyValue(pick('bundleValue'));
-  if (count != null) {
-    bundleValue = count * BUNDLE_VALUE_DZD;
-  } else if (bundleValue != null && bundleValue >= 0) {
-    count = Math.round(bundleValue / BUNDLE_VALUE_DZD);
-  }
-  let total = parseMoneyValue(pick('total'));
-  if (total == null) total = parseMoneyValue(pick('totalMoney'));
-  if (bundleValue != null && cash != null) total = bundleValue + cash;
-  let difference = parseMoneyValue(pick('difference'));
-  if (total != null) difference = total - EXPECTED_TOTAL_DZD;
   return {
     remainingBundles: serials,
     remainingBundlesCount: count,
-    cashMoney,
-    bundleValue,
-    total,
-    totalMoney: total,
-    difference,
-    remainingMoney: cashMoney,
   };
 }
 // First source (sheet, then body) carrying any of the alias keys.
@@ -1769,11 +1786,13 @@ function resteFieldSource(body, sheet, keys) {
   }
   return null;
 }
-// Merge the v8 fields from a POST payload over the previous record.
-// Absent = keep previous (old payload never erases new fields);
-// sent empty/null = clear; invalid type = keep previous.
-// Legacy remainingMoney (without cashMoney) maps to cashMoney.
+// Merge LE RESTE (remaining bundles only) from a POST payload over
+// the previous record. Absent = keep previous (old payload never
+// erases it); sent empty/null = clear; invalid type = keep previous.
+// Old money-account fields in the payload are accepted and ignored.
 function mergedResteFields(body, sheet, prevRecord) {
+  stripIgnoredMoneyKeys(body);
+  stripIgnoredMoneyKeys(sheet);
   const prev = resteFields(prevRecord);
   let serials = prev.remainingBundles;
   let count = prev.remainingBundlesCount;
@@ -1806,62 +1825,16 @@ function mergedResteFields(body, sheet, prevRecord) {
       if (c != null) count = c;
     }
   }
-  let cashMoney = prev.cashMoney;
-  const cashHit = resteFieldSource(body, sheet, ['cashMoney', 'cash']);
-  const legacyHit = resteFieldSource(body, sheet, ['remainingMoney']);
-  if (cashHit) {
-    const raw = cashHit.source[cashHit.key];
-    if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
-      cashMoney = '';
-    } else {
-      const norm = normalizeCashMoney(raw);
-      if (norm != null) cashMoney = norm;
-    }
-  } else if (legacyHit) {
-    // Old payload: remainingMoney is the cash.
-    cashMoney = normalizeRemainingMoney(legacyHit.source[legacyHit.key]);
-  }
-  const moneyField = (keys, previous) => {
-    const hit = resteFieldSource(body, sheet, keys);
-    if (!hit) return previous;
-    const raw = hit.source[hit.key];
-    if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
-      return null;
-    }
-    const n = parseMoneyValue(raw);
-    return n == null ? previous : n;
-  };
-  let bundleValue = moneyField(
-    ['bundleValue', 'remainingBundlesValue', 'bundlesValue'],
-    prev.bundleValue);
-  let total = moneyField(['total', 'totalMoney', 'resteTotal'], prev.total);
-  let difference = moneyField(
-    ['difference', 'resteDifference', 'totalDifference'], prev.difference);
-  // Recompute from the known inputs: bundle 2000, expected total 18000.
-  const cash = parseMoneyValue(cashMoney);
-  if (count != null) {
-    bundleValue = count * BUNDLE_VALUE_DZD;
-  } else if (bundleValue != null && bundleValue >= 0) {
-    count = Math.round(bundleValue / BUNDLE_VALUE_DZD);
-  }
-  if (bundleValue != null && cash != null) total = bundleValue + cash;
-  if (total != null) difference = total - EXPECTED_TOTAL_DZD;
   return {
     remainingBundles: serials,
     remainingBundlesCount: count,
-    cashMoney,
-    bundleValue,
-    total,
-    totalMoney: total,
-    difference,
-    remainingMoney: cashMoney,
   };
 }
 
 // ---------- FEUILLE DE ROUTE + GRAPHIQUE DE ROUTE fields (v7) ----------
 // Collector string fields with their length caps. Times, the service
 // number and the internet capacities are kept exactly as written
-// (string form), like remainingMoney.
+// (string form).
 const COLLECTOR_STRING_FIELDS = [
   ['parkExitTime', MAX_SHEET_TIME_CHARS],
   ['serviceStartTime', MAX_SHEET_TIME_CHARS],
@@ -2001,7 +1974,7 @@ function sheetV7Fields(record) {
 
 // Summary fields lifted from the sheet, plus the full sheet object.
 function sheetSummary(record) {
-  const s = record.sheet || {};
+  const s = stripIgnoredMoneyKeys({ ...(record.sheet || {}) });
   const condition = sheetConditionFields(record);
   const v7 = sheetV7Fields(record);
   const reste = resteFields(record);
@@ -2311,7 +2284,7 @@ const server = http.createServer(async (req, res) => {
       // Arabic-normalized search like /api/search (name tokens in any
       // order, ة/ه and ي/ى folded, phone digits), plus phoneCode /
       // line / busNumber / role matching.
-      if (method === 'GET' && pathname === '/api/profiles') {
+      if (method === 'GET' && (pathname === '/api/profiles' || pathname === '/api/workers')) {
         const q = (url.searchParams.get('q') || '').trim();
         const queryNorm = normalizeArabicName(q);
         // v14: every registered worker (profile, heartbeat or sheet),
@@ -2333,7 +2306,7 @@ const server = http.createServer(async (req, res) => {
           if (bySurname !== 0) return bySurname;
           return a.firstName.localeCompare(b.firstName, 'ar');
         });
-        return sendJson(res, 200, { profiles });
+        return sendJson(res, 200, { profiles, workers: profiles });
       }
 
       // POST /api/documents  (v10, create + resolve recipients)
@@ -3514,9 +3487,8 @@ const server = http.createServer(async (req, res) => {
         } else {
           sheet.bundleSerials = normalizeBundleSerials(prevInner.bundleSerials);
         }
-        // v8 LE RESTE + cash: absent keeps previous (old payloads
-        // never erase the new fields); old remainingMoney maps to
-        // cashMoney. Computed bundleValue/total/difference included.
+        // LE RESTE (remaining bundles only): absent keeps previous;
+        // old money-account fields are accepted and ignored.
         const reste = mergedResteFields(body, sheet, prevSheet);
         Object.assign(sheet, reste);
         // v7 FEUILLE/GRAPHIQUE fields: absent keeps previous, explicit
@@ -3640,7 +3612,7 @@ const server = http.createServer(async (req, res) => {
               r.collectorFullName, r.driverFullName, r.fullName,
               s.collectorFullName, s.driverFullName, s.fullName,
               s.date, s.period, r.deviceCode,
-              r.bus, sheetLine(r), reste.cashMoney, reste.remainingMoney,
+              r.bus, sheetLine(r),
               ...(Array.isArray(reste.remainingBundles)
                 ? reste.remainingBundles : []),
               v7.serviceNumber, v7.parkExitTime, v7.serviceStartTime,
@@ -3660,7 +3632,8 @@ const server = http.createServer(async (req, res) => {
         }
         const sheets = records
           .map(sheetSummary)
-          .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+          .sort((a, b) => String(b.receivedAt || b.updatedAt || '')
+            .localeCompare(String(a.receivedAt || a.updatedAt || '')));
         return sendJson(res, 200, { sheets });
       }
 
@@ -3697,7 +3670,7 @@ const server = http.createServer(async (req, res) => {
           ...sheetV7Fields(record),
           ...sheetConditionFields(record),
           sheet: {
-            ...(record.sheet || {}),
+            ...stripIgnoredMoneyKeys({ ...(record.sheet || {}) }),
             ...resteFields(record),
             ...sheetV7Fields(record),
             ...sheetConditionFields(record),
@@ -3727,8 +3700,19 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Flush any debounced write before the process goes away.
+let shuttingDown = false;
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    flushSaveDb().then(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  });
+}
+
 server.listen(PORT, () => {
-  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE/cash + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & voice calls + v14 registration fix + v15 text-only messages, open-mic streamed call audio (mu-law clientSeq jitter reorder), long-poll comms signaling, in-app update, full-name compat) listening on port ${PORT}`);
+  console.log(`line101-central-server v${VERSION} (all lines incl. 106C + staff + crew names/phones + search + bus condition + feuille/graphique de route + LE RESTE (bundles only) + public passenger /public/lines & /public/buses + worker profiles & company documents/inbox/ack + central-initiated message threads & voice calls + v14 registration fix + v15 text-only messages, open-mic streamed call audio (mu-law clientSeq jitter reorder), long-poll comms signaling, in-app update, full-name compat) listening on port ${PORT}`);
   console.log(`data file: ${DATA_FILE}`);
   if (!process.env.CENTRAL_CODE) {
     console.log('WARNING: CENTRAL_CODE not set, using default "101" (local test only). Set a secret CENTRAL_CODE in production.');
